@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- "evp" SharedPreferences hold the private-vault PIN hash, TOTP secret
+         and private video list, so they must never leave the device. -->
+    <exclude domain="sharedpref" path="evp.xml" />
+    <exclude domain="file" path="private_videos/" />
+</full-backup-content>

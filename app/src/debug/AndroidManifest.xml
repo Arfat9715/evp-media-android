@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: Revyl/device testing needs a debuggable APK.
+     Release builds do not include this manifest, so they stay non-debuggable. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:debuggable="true" />
+</manifest>
