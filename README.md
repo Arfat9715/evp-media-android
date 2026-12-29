@@ -1,3 +1,5 @@
+![EVP Media for Android — free open-source media player by Mohammad Arafat](docs/evp-media-android-banner.png)
+
 <div align="center">
 
 # EVP Media for Android
