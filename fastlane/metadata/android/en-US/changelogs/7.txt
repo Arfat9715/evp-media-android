@@ -1,0 +1,1 @@
+Full native video quality, plain black loading screen, real refresh rescan, current/total duration, folder grid with series grouping, file management (delete/move/copy/new folder), long-press preview, Up Next countdown, equalizer On/Off, and fewer install-blocking permissions.

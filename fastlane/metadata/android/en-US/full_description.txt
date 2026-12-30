@@ -1,0 +1,13 @@
+EVP Media (Every Video Player Media) is a free and open-source video player for Android, built so nobody is left out: every common video format, on 32-bit and 64-bit phones, with no ads and no tracking.
+
+Features:
+* Plays MKV, MP4, MOV, HEVC and other common formats using the libVLC engine by VideoLAN
+* Dual audio track selection and subtitle selection
+* Folder-wise library of the videos already on your phone
+* Background play and audio-only mode, picture-in-picture
+* Equalizer, playback speed, loop, sleep timer, screenshot
+* Gesture controls: swipe to seek, double-tap to skip, pinch to zoom
+* File management: delete, move, copy and create folders, plus a private folder
+* Clean, compact player controls that stay out of the video's way
+
+EVP Media is free software under the GPL-3.0 license. The playback engine is libVLC by VideoLAN (LGPL-2.1). Source code: https://github.com/Arfat9715/evp-media-android

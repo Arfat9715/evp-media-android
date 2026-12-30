@@ -25,7 +25,7 @@ else
 fi
 $BT/aapt2 link -o $OUT/app-unsigned.apk -I $AJ --manifest $OUT/AndroidManifest.xml \
   --java $OUT/gen --extra-packages "$PKGS" --auto-add-overlay \
-  --min-sdk-version 26 --target-sdk-version 34 --version-code 6 --version-name 0.04.1 \
+  --min-sdk-version 26 --target-sdk-version 34 --version-code 7 --version-name 0.04.5 \
   $OUT/compiled/1/*.flat $(for f in $(find $OUT/compiled -mindepth 2 -name '*.flat' | grep -v '/compiled/1/'); do echo -R $f; done)
 # classpath
 CP=$AJ
@@ -62,7 +62,7 @@ cp -a tools/aar/libvlc-all-3.6.5/assets $OUT/native/assets
 (cd $OUT/native && zip -qr $OUT/app-unsigned.apk lib assets)
 $BT/zipalign -f 4 $OUT/app-unsigned.apk $OUT/app-aligned.apk
 mkdir -p app/build/outputs/apk/debug
-OUTAPK=${OUTAPK:-app/build/outputs/apk/debug/EVP-Media-Android-v0.04.1-arm64.apk}
+OUTAPK=${OUTAPK:-app/build/outputs/apk/debug/EVP-Media-Android-v0.04.5-arm64.apk}
 mkdir -p "$(dirname "$OUTAPK")"
 if [ "${DEBUG:-0}" = "1" ]; then
   if [ ! -f tools/debug.keystore ]; then
@@ -85,7 +85,7 @@ else
     chmod 600 tools/release.keystore
   fi
   RP=$(sed -n 's/^storePassword=//p' tools/release-signing.properties)
-  $BT/apksigner sign --ks tools/release.keystore --ks-pass "pass:$RP" --key-pass "pass:$RP" \
+  $BT/apksigner sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --ks tools/release.keystore --ks-pass "pass:$RP" --key-pass "pass:$RP" \
     --ks-key-alias evpmedia --out "$OUTAPK" $OUT/app-aligned.apk
 fi
 $BT/apksigner verify --print-certs "$OUTAPK" | head -3

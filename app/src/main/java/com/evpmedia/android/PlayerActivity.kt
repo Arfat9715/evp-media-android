@@ -22,7 +22,10 @@ import java.util.concurrent.Executors
 
 class PlayerActivity : Activity() {
     private lateinit var root: FrameLayout
-    private lateinit var playerView: TextureView
+    private lateinit var playerView: SurfaceView
+    private var blackCover: View? = null // hides decoder green first frame (SurfaceView has no alpha)
+    private var skeletonOverlay: View? = null // 2s skeleton before every video
+    private var skeletonUntilMs = 0L
     private lateinit var controls: FrameLayout
     private var blurBackdrop: ImageView? = null
     private var topBlurBackdrop: ImageView? = null
@@ -32,7 +35,6 @@ class PlayerActivity : Activity() {
     private lateinit var titleView: TextView
     private lateinit var timeView: TextView
     private lateinit var timeline: TimelineView
-    private var savedSurface: android.graphics.SurfaceTexture? = null
     private lateinit var hud: LinearLayout
     private lateinit var hudIcon: ImageView
     private lateinit var hudText: TextView
@@ -79,6 +81,30 @@ class PlayerActivity : Activity() {
     private var zoomPillText: TextView? = null
     private var abA = -1L; private var abB = -1L
     private var equalizer: MediaPlayer.Equalizer? = null
+    // Equalizer On/Off (remembered). Default OFF: merely opening the
+    // equalizer must NOT change the sound -- it only applies after the
+    // user turns it On. Off = normal/original sound again.
+    private fun eqEnabled() =
+        getSharedPreferences("evp", MODE_PRIVATE).getBoolean("eqEnabled", false)
+    private fun ensureEqualizer(): MediaPlayer.Equalizer? {
+        if (equalizer == null) {
+            val saved = getSharedPreferences("evp", MODE_PRIVATE).getInt("eqPreset", -1)
+            equalizer = try {
+                if (saved in 0 until MediaPlayer.Equalizer.getPresetCount())
+                    MediaPlayer.Equalizer.createFromPreset(saved)
+                else MediaPlayer.Equalizer.create()
+            } catch (e: Exception) { null }
+        }
+        return equalizer
+    }
+    /** Apply EQ to the player only when switched On; Off clears it. */
+    private fun applyEqualizerState() {
+        val p = player ?: return
+        try {
+            if (eqEnabled()) ensureEqualizer()?.let { p.setEqualizer(it) }
+            else p.setEqualizer(null)
+        } catch (e: Exception) {}
+    }
     private var backgroundRequested = false
     private var enteringPip = false
     private var pendingSeekMs = -1L
@@ -86,6 +112,14 @@ class PlayerActivity : Activity() {
     private var pendingResumeMs = 0L
     private var currentPfd: android.os.ParcelFileDescriptor? = null
     private var softwareDecode = false
+    // Decoder tier: 0 = HW direct rendering (best quality, most videos),
+    // 1 = HW without direct rendering, 2 = software. Some codecs on some
+    // phones (realme C25s / MediaTek) render solid GREEN in tier 0 -- the
+    // chroma planes never reach the surface. A green-frame check under
+    // the black cover escalates the tier automatically and remembers it
+    // per video, so the user never sees the corruption twice.
+    private var decoderTier = 0
+    private var greenCheckGen = -1
     private var manualOrientation = false
     private var orientationIndex = -1
     private var loadGeneration = 0
@@ -113,6 +147,10 @@ class PlayerActivity : Activity() {
     private var appliedRatio = 0f
     private val ratioCache = mutableMapOf<String, Float>() // uri -> display ratio
     private var zoomAnimator: ValueAnimator? = null
+    private var lastBufferW = -1; private var lastBufferH = -1
+    private var nextOverlay: View? = null
+    private var nextCountdown: Runnable? = null
+    private var nextPendingIndex = -1
     private var blurFrame: Bitmap? = null
     private var blurFrameAt = 0L
     private var blurBusy = false
@@ -208,8 +246,7 @@ class PlayerActivity : Activity() {
                 // Reveal only once real frames are flowing (time past
                 // 300ms): revealing on Vout/Playing showed the decoder's
                 // first uninitialised GREEN frame as a flash at start.
-                if (p.isPlaying && p.time > 300 && ::playerView.isInitialized &&
-                    playerView.alpha < 1f) playerView.alpha = 1f
+                if (p.isPlaying && p.time > 700) hideBlackCover(animated = false)
                 val dur = p.length.coerceAtLeast(0)
                 val pos = p.time.coerceAtLeast(0)
                 timeline.durationMs = dur
@@ -220,7 +257,7 @@ class PlayerActivity : Activity() {
                     if (pendingSeekMs >= 0 && System.currentTimeMillis() - pendingSeekAt >= 2500) pendingSeekMs = -1
                     timeline.updatePlayback(pos, p.isPlaying, if (holdSpeedActive) 2f else speed)
                     timeline.bufferedMs = pos
-                    timeView.text = fmtTime(pos)
+                    timeView.text = fmtTime(pos) + " / " + fmtTime(dur)
                 }
                 if (::metaView.isInitialized && videoH > 0)
                     metaView.text = "${videoW}×${videoH} · ${fmtTime(dur)}"
@@ -255,7 +292,10 @@ class PlayerActivity : Activity() {
                     playerView.width > 0 && playerView.height > 0 &&
                     (lastVoutW != rectW || lastVoutH != rectH ||
                         kotlin.math.abs(playerView.width - rectW) > 2 ||
-                        kotlin.math.abs(playerView.height - rectH) > 2))
+                        kotlin.math.abs(playerView.height - rectH) > 2 ||
+                        (kotlin.math.abs(zoomScale - 1f) <= 0.01f &&
+                            (playerView.translationX != 0f || playerView.translationY != 0f ||
+                                playerView.scaleX != 1f || playerView.scaleY != 1f))))
                     applyFill()
                 if (abA >= 0 && abB > abA && pos >= abB &&
                     !(pendingSeekMs == abA &&
@@ -277,15 +317,15 @@ class PlayerActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         useMaxRefreshRate()
-        if (Build.VERSION.SDK_INT >= 26) try {
-            window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
-        } catch (e: Exception) {}
+        // No wide-colour-gamut window: it washed/green-tinted the
+        // SurfaceView picture on some panels. Plain sRGB like MX.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         boostPercent = getSharedPreferences("evp", MODE_PRIVATE)
             .getInt("audioBoost", 100).coerceIn(100, 200)
         uris = (intent.getStringArrayListExtra("uris") ?: arrayListOf()).map { Uri.parse(it) }
         titles = intent.getStringArrayListExtra("titles") ?: uris.map { it.lastPathSegment ?: "Video" }
+        seedRatios(intent)
         brightness = window.attributes.screenBrightness.takeIf { it > 0 } ?: 0.5f
         // Orient BEFORE building UI / starting playback: rotating after play
         // starts rebuilt the whole UI mid-start and glitched the first frames.
@@ -308,10 +348,23 @@ class PlayerActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3)
-        // Foreground service so Background Play survives leaving the app
-        val svc = Intent(this, PlaybackService::class.java)
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+        // NO foreground service for normal playback (it stayed active
+        // forever, eating RAM). Engine runs in-process; the service is
+        // started only when Background Play is actually chosen.
+        PlayerHolder.ensureEngine(this)
         waitForPlayer(intent.getIntExtra("index", 0))
+    }
+
+    /** Library display sizes (rotation applied) seed the aspect, so a
+     *  vertical video is right from the first frame even when its
+     *  metadata cannot be read here (vertical MKV/reels zoomed/shrank). */
+    private fun seedRatios(i: Intent) {
+        val ws = i.getIntegerArrayListExtra("widths") ?: return
+        val hs = i.getIntegerArrayListExtra("heights") ?: return
+        uris.forEachIndexed { idx, uri ->
+            val w = ws.getOrNull(idx) ?: 0; val h = hs.getOrNull(idx) ?: 0
+            if (w > 0 && h > 0) ratioCache[uri.toString()] = w.toFloat() / h
+        }
     }
 
     private fun makePopup() = GlassPopup(root).apply {
@@ -338,6 +391,7 @@ class PlayerActivity : Activity() {
                     uris = newUris
                     titles = intent.getStringArrayListExtra("titles")
                         ?: uris.map { it.lastPathSegment ?: "Video" }
+                    seedRatios(intent)
                     pendingPipLoad = idx to resumePosition(uris.getOrNull(idx), idx)
                 }
             }
@@ -348,6 +402,7 @@ class PlayerActivity : Activity() {
         saveProgress(force = true)
         uris = newUris
         titles = intent.getStringArrayListExtra("titles") ?: uris.map { it.lastPathSegment ?: "Video" }
+        seedRatios(intent)
         enteringPip = false; backgroundRequested = false; audioOnly = false
         if (::audioOnlyView.isInitialized) audioOnlyView.visibility = View.GONE
         val idx = intent.getIntExtra("index", 0).coerceIn(0, (uris.size - 1).coerceAtLeast(0))
@@ -377,7 +432,7 @@ class PlayerActivity : Activity() {
         if (p == null || PlayerHolder.libVlc == null) {
             // Never spin forever if the service/engine failed to start.
             if (attempt > 250) { toast("Cannot start the player"); setControls(true); return }
-            handler.postDelayed({ waitForPlayer(index, attempt + 1) }, 120); return
+            handler.postDelayed({ waitForPlayer(index, attempt + 1) }, 30); return
         }
         player = p
         attachVideo()
@@ -391,10 +446,8 @@ class PlayerActivity : Activity() {
                     // until frames flow, then fade the video in.
                     val gen = loadGeneration
                     handler.postDelayed({
-                        if (gen == loadGeneration && ::playerView.isInitialized &&
-                            player?.isPlaying == true && playerView.alpha < 1f)
-                            playerView.animate().alpha(1f).setDuration(160).start()
-                    }, 320)
+                        if (gen == loadGeneration) checkGreenFrame(gen, 0)
+                    }, 800)
                     if (pendingResumeMs > 0) {
                         // :start-time normally lands on the resume point. Only
                         // seek as a fallback, after it has had time to settle:
@@ -476,10 +529,36 @@ class PlayerActivity : Activity() {
             // never keep playing after leaving with Back.
             try { player?.pause() } catch (e: Exception) {}
             backgroundRequested = false
+            stopBackgroundService()
         }
         super.finish()
         @Suppress("DEPRECATION") overridePendingTransition(R.anim.enter_left, R.anim.exit_right)
     }
+    private fun showBlackCover() {
+        blackCover?.let { it.animate().cancel(); it.alpha = 1f; it.visibility = View.VISIBLE }
+    }
+    private fun hideBlackCover(animated: Boolean = true) {
+        // Skeleton first: never reveal video before its 2s are done.
+        if (System.currentTimeMillis() < skeletonUntilMs) return
+        val c = blackCover ?: return
+        if (c.visibility != View.VISIBLE) return
+        if (animated) c.animate().alpha(0f).setDuration(160)
+            .withEndAction { c.visibility = View.GONE }.start()
+        else { c.animate().cancel(); c.alpha = 0f; c.visibility = View.GONE }
+    }
+    /** Foreground service ONLY for real Background Play / Audio Only
+     *  leaving the screen. Normal playback runs in-process: no service,
+     *  no ongoing notification, no background RAM/process. */
+    private fun startBackgroundService() {
+        try {
+            val svc = Intent(this, PlaybackService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+        } catch (e: Exception) {}
+    }
+    private fun stopBackgroundService() {
+        try { stopService(Intent(this, PlaybackService::class.java)) } catch (e: Exception) {}
+    }
+
     /** setWindowSize with the same size repeatedly resized the surface and
      *  glitched the first frames; only send real size changes. */
     private fun setVoutWindowSize(w: Int, h: Int, force: Boolean = false) {
@@ -491,46 +570,48 @@ class PlayerActivity : Activity() {
     }
 
     /**
-     * Full quality: the TextureView surface buffer must hold the video
-     * at its NATIVE resolution. Sized only to the view, a 1080p/4K
-     * video was downscaled into the smaller surface and then stretched
-     * back up on screen — the compressed, low-quality look. Buffer =
-     * native video size (capped at 4K), never smaller than the view.
+     * Full quality, MX-style: SurfaceView + MediaCodec direct rendering.
+     * The surface buffer is the video's NATIVE size (never downscaled
+     * into a smaller buffer, never upscaled by libVLC software): the
+     * hardware decoder renders native frames and the hardware composer
+     * scales that buffer to the on-screen rect. TextureView forced
+     * every frame through a GL texture with bilinear scaling -- the
+     * soft look vs MX/MS Player. Buffer aspect follows the rect (Fit/
+     * Fill rects already have the video aspect, so buffer = exact
+     * native size there); capped at 4K.
      */
-    private fun applyNativeBuffer(rectW: Int = playerView.width, rectH: Int = playerView.height) {
-        if (!::playerView.isInitialized) return
-        if (rectW <= 0 || rectH <= 0) return
-        val st = try { playerView.surfaceTexture } catch (e: Exception) { null } ?: return
-        // Buffer aspect MUST match the on-screen rect aspect. The old
-        // max(videoW, viewW) x max(videoH, viewH) mixed the two aspects,
-        // which could crop/stretch the picture instead of fitting it whole.
-        // Scale the rect up toward native resolution, same aspect, cap 4K.
-        var scale = 1f
-        if (videoW > 0 && videoH > 0)
-            // Never below 1: the seeded 1000px-high size made scale < 1
-            // and shrank the buffer under the rect (small/soft picture)
-            // until the real track size arrived.
-            scale = maxOf(1f, videoW.toFloat() / rectW, videoH.toFloat() / rectH)
-        scale = minOf(scale, 3840f / rectW, 2160f / rectH)
-        val bw = (rectW * scale).toInt().coerceIn(1, 3840)
-        val bh = (rectH * scale).toInt().coerceIn(1, 2160)
-        try { st.setDefaultBufferSize(bw, bh) } catch (e: Exception) {}
+    private fun applyNativeBuffer(rectW: Int = 0, rectH: Int = 0) {
+        // Deliberately NO holder.setFixedSize(). Forcing a native-size
+        // buffer while also resizing the SurfaceView to a custom rect
+        // made Android/libVLC disagree on the surface frame: videos
+        // rendered small, pushed to the left/top, cropped, or with
+        // green/purple decoder corruption (wrong stride/crop) on the
+        // realme C25s -- landscape, square and vertical alike.
+        // Standard libVLC layout instead: full-screen SurfaceView,
+        // MediaCodec direct rendering (quality unchanged), libVLC
+        // letterboxes/crops centred inside it via videoScale.
     }
-
     private fun attachVideo() {
         val p = player ?: return
-        if (!::playerView.isInitialized || !playerView.isAvailable) return // wait for surface
+        if (!::playerView.isInitialized || playerView.holder.surface?.isValid != true) return // wait for surface
         val vout = p.vlcVout
         if (vout.areViewsAttached()) { // rotate: keep same surface, never restart/slow video
             // Keep libVLC's window on the intended Fit rect, not on
             // whatever the view happens to measure mid-rotation.
-            if (rectW > 0 && rectH > 0) applyFill()
-            else setVoutWindowSize(playerView.width, playerView.height, force = true)
+            applyFill()
             return
         }
         vout.setVideoView(playerView)
-        if (rectW > 0 && rectH > 0) setVoutWindowSize(rectW, rectH, force = true)
-        else setVoutWindowSize(playerView.width, playerView.height, force = true)
+        // libVLC centering fix: window size = SCREEN size, set BEFORE
+        // attachViews (and re-set on surface/config change below).
+        // A wrong/late window size is what left video small, pushed
+        // to one side, or off-screen.
+        val dm = resources.displayMetrics
+        val sw = if (::root.isInitialized && root.width > 0) root.width
+            else if (playerView.width > 0) playerView.width else dm.widthPixels
+        val sh = if (::root.isInitialized && root.height > 0) root.height
+            else if (playerView.height > 0) playerView.height else dm.heightPixels
+        setVoutWindowSize(sw, sh, force = true)
         vout.attachViews { _, width, height, _, _, _, _ ->
             if (width > 0 && height > 0) {
                 // Coded size only until the track gives display size
@@ -558,27 +639,51 @@ class PlayerActivity : Activity() {
             var dw = vt.width.toFloat(); var dh = vt.height.toFloat()
             if (vt.sarNum > 0 && vt.sarDen > 0) dw *= vt.sarNum.toFloat() / vt.sarDen
             if (vt.orientation >= 4) { val t = dw; dw = dh; dh = t } // Left/Right = transposed
+            // Camera videos: coded 1920x1080 + rotation 90. The retriever
+            // ratio already has rotation applied and is the truth for the
+            // on-screen shape; the track orientation enum alone made some
+            // camera videos zoom/shift/shrink. Prefer the retriever ratio,
+            // keeping the track's pixel count for the native buffer.
+            val metaRatio = uris.getOrNull(currentIndex)?.let { ratioCache[it.toString()] } ?: 0f
+            if (metaRatio > 0f && kotlin.math.abs(metaRatio - dw / dh) > 0.02f) {
+                val area = dw * dh
+                dh = kotlin.math.sqrt(area / metaRatio); dw = dh * metaRatio
+            }
             videoW = dw.toInt().coerceAtLeast(1); videoH = dh.toInt().coerceAtLeast(1)
             displayRatio = dw / dh
             applyNativeBuffer() }
     }
 
-    private fun loadIndex(index: Int, startMs: Long, software: Boolean = false) {
+    private fun loadIndex(index: Int, startMs: Long, software: Boolean = false, tier: Int = -1) {
         val p = player ?: return
         val libVlc = PlayerHolder.libVlc ?: return
         val uri = uris.getOrNull(index) ?: return
+        cancelNextCountdown()
         endHoldSpeed() // a held 2x must never leak into the next video
         if (index != currentIndex && sleepAtEnd) { sleepAtEnd = false; sleepChoice = 0 }
         pendingSeekMs = -1 // stale seek target must not block/save into this video
         currentIndex = index
         loadGeneration++
-        softwareDecode = software
+        // Remembered tier for this exact video wins (a video that went
+        // green before opens straight in the decoder that worked).
+        decoderTier = when {
+            software -> 2
+            tier >= 0 -> tier
+            else -> try { getSharedPreferences("evp", MODE_PRIVATE)
+                .getInt("decoderTier_" + uri.hashCode(), 0) } catch (e: Exception) { 0 }
+        }
+        softwareDecode = decoderTier >= 2
+        val software = softwareDecode
         ended = false
         // Hide the previous video's last frame until this one's output is
         // ready (Vout/Playing restores alpha): no old-frame flash at start.
-        if (::playerView.isInitialized && !audioOnly) {
-            playerView.animate().cancel(); playerView.alpha = 0f }
-        videoW = 0; videoH = 0; displayRatio = 0f // never scale a new video with the old size
+        if (!audioOnly) showBlackCover()
+        // Every video: 2 second skeleton loading (no seconds number)
+        // while the engine loads underneath, muted. Video+audio only
+        // start for the viewer when the skeleton finishes.
+        skeletonUntilMs = System.currentTimeMillis() + 2000
+        skeletonOverlay?.let { it.animate().cancel(); it.alpha = 1f; it.visibility = View.VISIBLE }
+        videoW = 0; videoH = 0; displayRatio = 0f; lastBufferW = 0; lastBufferH = 0 // never scale a new video with the old size
         acceptTrackSize = false; appliedRatio = 0f
         zoomAnimator?.cancel(); zoomAnimator = null // no stale zoom animation into this video
         rectW = -1; rectH = -1; rectRootW = -1; rectRootH = -1
@@ -591,8 +696,9 @@ class PlayerActivity : Activity() {
         // Seed THIS video's ratio from its own metadata (autoOrient read
         // it) so the first rect is already right — never the old video's.
         ratioCache[uri.toString()]?.let { r ->
-            if (r > 0f) { displayRatio = r
-                videoW = (1000f * r).toInt().coerceAtLeast(1); videoH = 1000 } }
+            // Ratio only -- never fake pixel size: a made-up 1777x1000
+            // sized the surface buffer wrong for 720p/480p videos.
+            if (r > 0f) displayRatio = r }
         // Content URIs: hand libVLC a real file descriptor (scoped storage /
         // many providers fail when libVLC tries to open content:// itself).
         // Plain files (Private vault lives in our own folder): hand
@@ -608,12 +714,24 @@ class PlayerActivity : Activity() {
             try { Media(libVlc, uri) } catch (e2: Exception) { null }
         }
         if (media == null) { onPlaybackError(); return }
-        // Hardware decode first; software (avcodec) fallback on retry
+        // Tier 0: HW direct rendering (MX-style, full quality).
+        // Tier 1: HW decode WITHOUT direct rendering + JNI codec path --
+        // fixes the solid-green chroma corruption some codecs/phones
+        // show in direct rendering, still hardware, still native size.
+        // Tier 2: software.
+        // HW is NOT forced: forcing made libVLC keep a decoder that
+        // cannot really handle the profile (10-bit/HDR/odd sizes) and
+        // paint green instead of falling back.
         media.setHWDecoderEnabled(!software, false)
-        media.addOption(":no-video-filter"); media.addOption(":video-filter=")
-        media.addOption(":avcodec-skiploopfilter=0")
-                media.addOption(if (software) ":codec=avcodec,none"
-            else ":codec=mediacodec_ndk,mediacodec_jni,avcodec,none")
+        if (software) media.addOption(":avcodec-skiploopfilter=0") // full deblock, SW only
+        media.addOption(when (decoderTier) {
+            2 -> ":codec=avcodec,none"
+            1 -> ":codec=mediacodec_jni,mediacodec_ndk,avcodec,none"
+            else -> ":codec=mediacodec_ndk,mediacodec_jni,avcodec,none"
+        })
+        media.addOption(if (decoderTier == 0) ":mediacodec-dr" else ":no-mediacodec-dr")
+        if (decoderTier == 1) media.addOption(":android-display-chroma=RV32")
+        media.addOption(":file-caching=1500") // preload ahead like YouTube, smoother seek/play
         if (startMs > 0) media.addOption(":start-time=${startMs / 1000.0}")
         val prefs = getSharedPreferences("evp", MODE_PRIVATE)
         media.addOption(":freetype-relative-fontsize=" + when (prefs.getString("subSize", "Medium")) {
@@ -635,8 +753,33 @@ class PlayerActivity : Activity() {
         try { oldPfd?.close() } catch (e: Exception) {}
         requestAudioFocus()
         p.play()
-        try { p.volume = boostPercent } catch (e: Exception) {} // booster survives next video
-        equalizer?.let { try { p.setEqualizer(it) } catch (e: Exception) {} }
+        // Failsafe: the black cover must never stay over a playing/
+        // paused video (black-screen reports). Real frames have long
+        // flowed by 1.6s; the green first frame is gone by then too.
+        val coverGen = loadGeneration
+        handler.postDelayed({
+            if (coverGen == loadGeneration && !audioOnly && greenCheckGen != coverGen &&
+                (player?.isPlaying == true || (player?.time ?: 0) > 0))
+                hideBlackCover()
+        }, 4000)
+        try { p.volume = 0 } catch (e: Exception) {} // silent during skeleton
+        val skelGen = loadGeneration; val skelStart = startMs
+        handler.postDelayed({
+            if (skelGen == loadGeneration) {
+                skeletonUntilMs = 0
+                // Start from the real start/resume point, not 2s in.
+                try {
+                    val t = player?.time ?: 0
+                    if (t > skelStart + 400 && t < skelStart + 4500)
+                        player?.time = skelStart
+                } catch (e: Exception) {}
+                try { player?.volume = boostPercent } catch (e: Exception) {}
+                skeletonOverlay?.animate()?.alpha(0f)?.setDuration(220)
+                    ?.withEndAction { skeletonOverlay?.visibility = View.GONE }?.start()
+                hideBlackCover()
+            }
+        }, 2000)
+        applyEqualizerState() // EQ only if user switched it On
         // Small resume popup just above the timeline (not for decoder retry)
         if (startMs >= 5000 && !software) showResumePill(startMs) else hideResumePillNow()
         rateRamp?.let { handler.removeCallbacks(it) }; rateRamp = null
@@ -696,6 +839,34 @@ class PlayerActivity : Activity() {
             if (uri.scheme == "file") { if (!tryPath()) tryFd() }
             else if (uri.scheme == "content") { if (!tryFd()) tryUri() }
             else tryUri()
+            // Retriever cannot read some vertical MKV/HEVC files: without
+            // size+rotation the rect was guessed and vertical videos
+            // zoomed/shrank. MediaExtractor reads those containers.
+            if (w <= 0 || h <= 0 || rot == 0) try {
+                val ex = android.media.MediaExtractor()
+                try {
+                    if (uri.scheme == "file" && !uri.path.isNullOrEmpty())
+                        ex.setDataSource(uri.path!!)
+                    else ex.setDataSource(this@PlayerActivity, uri, null)
+                    for (t in 0 until ex.trackCount) {
+                        val f = ex.getTrackFormat(t)
+                        if ((f.getString(android.media.MediaFormat.KEY_MIME) ?: "")
+                                .startsWith("video/")) {
+                            val ew = if (f.containsKey(android.media.MediaFormat.KEY_WIDTH))
+                                f.getInteger(android.media.MediaFormat.KEY_WIDTH) else 0
+                            val eh = if (f.containsKey(android.media.MediaFormat.KEY_HEIGHT))
+                                f.getInteger(android.media.MediaFormat.KEY_HEIGHT) else 0
+                            val erot = if (f.containsKey(android.media.MediaFormat.KEY_ROTATION))
+                                f.getInteger(android.media.MediaFormat.KEY_ROTATION) else 0
+                            if (ew > 0 && eh > 0 && (w <= 0 || h <= 0 ||
+                                    (rot == 0 && (erot == 90 || erot == 270)))) {
+                                w = ew; h = eh; rot = erot
+                            }
+                            break
+                        }
+                    }
+                } finally { try { ex.release() } catch (e: Exception) {} }
+            } catch (e: Exception) {}
             if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
             if (w > 0 && h > 0) {
                 orientCache[uri.toString()] = w > h
@@ -723,16 +894,76 @@ class PlayerActivity : Activity() {
         val network = scheme == "http" || scheme == "https" || scheme == "rtsp"
         handler.postDelayed(r, if (network) 15000 else 4500) // slow network != decoder failure
     }
+    /** Solid-green corruption check, run under the black cover ~800ms
+     *  after Playing. Samples the centre of the surface via PixelCopy:
+     *  if most sampled pixels are saturated green (G far above R and B),
+     *  the decoder's chroma never arrived -- escalate decoder tier,
+     *  reload at the same position, remember the tier for this video.
+     *  Two consecutive green samples required, so a genuinely green
+     *  scene or one bad first frame never triggers a reload. Any
+     *  PixelCopy failure just reveals the video (never trap on black). */
+    private fun checkGreenFrame(gen: Int, attempt: Int) {
+        if (gen != loadGeneration || audioOnly || blackCover?.visibility != View.VISIBLE) { hideBlackCover(); return }
+        greenCheckGen = gen
+        if (!::playerView.isInitialized || playerView.width <= 0 || playerView.height <= 0) {
+            greenCheckGen = -1; hideBlackCover(); return
+        }
+        val bmp = try { Bitmap.createBitmap(96, 54, Bitmap.Config.ARGB_8888) }
+            catch (e: Exception) { greenCheckGen = -1; hideBlackCover(); return }
+        try {
+            android.view.PixelCopy.request(playerView, bmp, { result ->
+                if (gen != loadGeneration) { try { bmp.recycle() } catch (e: Exception) {}; return@request }
+                var green = 0; var total = 0
+                if (result == android.view.PixelCopy.SUCCESS) {
+                    // centre 70% only: letterbox bars / overlays excluded
+                    var y = 8
+                    while (y < 46) {
+                        var x = 14
+                        while (x < 82) {
+                            val px = bmp.getPixel(x, y)
+                            val r = android.graphics.Color.red(px)
+                            val g = android.graphics.Color.green(px)
+                            val b = android.graphics.Color.blue(px)
+                            total++
+                            if (g > 80 && g > r * 17 / 10 && g > b * 17 / 10) green++
+                            x += 4
+                        }
+                        y += 4
+                    }
+                }
+                try { bmp.recycle() } catch (e: Exception) {}
+                val corrupted = total > 0 && green * 100 / total >= 55
+                when {
+                    corrupted && attempt == 0 ->
+                        handler.postDelayed({ if (gen == loadGeneration) checkGreenFrame(gen, 1) }, 600)
+                    corrupted && decoderTier < 2 -> {
+                        val pos = player?.time?.coerceAtLeast(0) ?: 0
+                        val next = decoderTier + 1
+                        uris.getOrNull(currentIndex)?.let { u ->
+                            try { getSharedPreferences("evp", MODE_PRIVATE).edit()
+                                .putInt("decoderTier_" + u.hashCode(), next).apply() }
+                            catch (e: Exception) {}
+                        }
+                        toast("Fixing video colour\u2026")
+                        greenCheckGen = -1
+                        loadIndex(currentIndex, pos, tier = next)
+                    }
+                    else -> { greenCheckGen = -1; hideBlackCover() }
+                }
+            }, handler)
+        } catch (e: Exception) { greenCheckGen = -1; hideBlackCover() }
+    }
+
     private fun onPlaybackError() {
         cancelWatchdog()
-        if (!softwareDecode) {
-            // hardware decode failed on this file/phone: retry software
+        if (decoderTier < 2) {
+            // this decoder failed on this file/phone: next tier down
             val pos = player?.time?.coerceAtLeast(0) ?: 0
             toast("Trying another decoder\u2026")
-            loadIndex(currentIndex, pos, software = true)
+            loadIndex(currentIndex, pos, tier = decoderTier + 1)
         } else {
             endHoldSpeed()
-            if (::playerView.isInitialized) playerView.alpha = 1f
+            hideBlackCover(animated = false)
             // Play button retries from here instead of a dead paused state.
             ended = true; focusPaused = false
             errorResumeMs = player?.time?.coerceAtLeast(0) ?: 0
@@ -745,6 +976,128 @@ class PlayerActivity : Activity() {
         }
     }
 
+
+    // ---------- Up Next countdown (5-6s, thumbnail, Play now / Exit) ----------
+    private fun cancelNextCountdown() {
+        nextCountdown?.let { handler.removeCallbacks(it) }; nextCountdown = null
+        nextPendingIndex = -1
+        nextOverlay?.let { ov -> (ov.parent as? ViewGroup)?.removeView(ov) }
+        nextOverlay = null
+    }
+    private fun showNextCountdown(nextIndex: Int) {
+        cancelNextCountdown()
+        ended = true; updatePlayIcon(); setControls(true)
+        nextPendingIndex = nextIndex
+        val nextUri = uris.getOrNull(nextIndex) ?: return
+        // Small bar on the RIGHT, just above the timeline -- not a big
+        // centre card, no dim over the video.
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = glassBg(this@PlayerActivity, 18f, 235); elevation = dp(18f).toFloat()
+            setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+        }
+        val thumb = ImageView(this).apply {
+            // Centre-crop always: portrait thumbs fill their tall box,
+            // landscape fill the wide box -- never stretched/squeezed.
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.rgb(28, 28, 28))
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, cdp(10f).toFloat())
+                }
+            }
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(92f), dp(54f))
+        }
+        bar.addView(thumb)
+        pool.execute {
+            var bmp: Bitmap? = null
+            try {
+                bmp = if (Build.VERSION.SDK_INT >= 29)
+                    contentResolver.loadThumbnail(nextUri, android.util.Size(480, 480), null)
+                else null
+            } catch (e: Exception) {}
+            if (bmp == null) try {
+                val r = MediaMetadataRetriever()
+                r.setDataSource(this@PlayerActivity, nextUri)
+                bmp = r.getFrameAtTime(1_000_000)
+                r.release()
+            } catch (e: Exception) {}
+            val b = bmp
+            if (b != null) runOnUiThread {
+                if (nextPendingIndex == nextIndex) {
+                    // Box follows the thumbnail's own shape.
+                    thumb.layoutParams = if (b.height > b.width)
+                        LinearLayout.LayoutParams(dp(40f), dp(60f))
+                    else LinearLayout.LayoutParams(dp(92f), dp(54f))
+                    thumb.setImageBitmap(b)
+                }
+            }
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10f), 0, dp(8f), 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        val countText = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 13f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD; maxLines = 1
+        }
+        texts.addView(countText)
+        texts.addView(TextView(this).apply {
+            text = shortName(titles.getOrNull(nextIndex) ?: "Next video")
+            setTextColor(Color.argb(205, 255, 255, 255)); textSize = 12f
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        bar.addView(texts)
+        fun nextBtn(label: String, primary: Boolean, run: () -> Unit) = TextView(this).apply {
+            text = label; gravity = Gravity.CENTER; textSize = 13f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(if (primary) Color.BLACK else Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = cdp(12f).toFloat()
+                setColor(if (primary) Color.WHITE else Color.rgb(52, 52, 52)) }
+            setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                if (!primary) leftMargin = dp(6f) }
+            rubberDrag { run() }
+        }
+        bar.addView(nextBtn("Play now", true) {
+            val i = nextPendingIndex; cancelNextCountdown()
+            if (i >= 0) loadIndex(i, 0) })
+        bar.addView(nextBtn("Cancel", false) {
+            cancelNextCountdown(); ended = true; updatePlayIcon() })
+        val panelH = bottomPanel?.height ?: 0
+        val aboveTimeline = if (panelH > 0)
+            panelH + dp(if (portrait) 14f else 2f) + dp(10f)
+        else dp(if (portrait) 170f else 110f)
+        val lp = FrameLayout.LayoutParams(
+            minOf(dp(360f), (resources.displayMetrics.widthPixels * 0.92f).toInt()), -2,
+            Gravity.BOTTOM or Gravity.END).apply {
+            rightMargin = dp(14f); bottomMargin = aboveTimeline }
+        nextOverlay = bar
+        root.addView(bar, lp)
+        bar.alpha = 0f; bar.translationX = dp(36f).toFloat()
+        bar.animate().alpha(1f).translationX(0f).setDuration(240)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+        var left = 6
+        countText.text = "Up next in $left"
+        val tick = object : Runnable {
+            override fun run() {
+                if (nextPendingIndex != nextIndex) return
+                left--
+                if (left <= 0) {
+                    val i = nextPendingIndex; cancelNextCountdown()
+                    if (i >= 0) loadIndex(i, 0)
+                } else {
+                    countText.text = "Up next in $left"
+                    nextCountdown = this; handler.postDelayed(this, 1000)
+                }
+            }
+        }
+        nextCountdown = tick; handler.postDelayed(tick, 1000)
+    }
+
     private fun onEnded() {
         if (sleepAtEnd) {
             sleepAtEnd = false; sleepChoice = 0; ended = true
@@ -754,8 +1107,8 @@ class PlayerActivity : Activity() {
         }
         when {
             repeatMode == 1 -> loadIndex(currentIndex, 0)
-            currentIndex + 1 < uris.size -> loadIndex(currentIndex + 1, 0)
-            repeatMode == 2 && uris.isNotEmpty() -> loadIndex(0, 0)
+            currentIndex + 1 < uris.size -> showNextCountdown(currentIndex + 1)
+            repeatMode == 2 && uris.isNotEmpty() -> showNextCountdown(0)
             else -> { ended = true; updatePlayIcon()
                 uris.getOrNull(currentIndex)?.let { u ->
                     getSharedPreferences("evp", MODE_PRIVATE).edit()
@@ -775,7 +1128,7 @@ class PlayerActivity : Activity() {
         buildUi(); popup = makePopup() // keep VLC surface attached: rotate must not restart video // callbacks must survive rotation (three-dot)
         // Rotate mid-play keeps the frame; rotate at the very start
         // must not reveal the green first frame either.
-        playerView.alpha = if ((player?.time ?: 0) > 300) 1f else 0f
+        if ((player?.time ?: 0) > 300) hideBlackCover(animated = false) else showBlackCover()
         attachVideo()
         root.post { // new orientation size: force libVLC to the new window size at once
             setVoutWindowSize(playerView.width, playerView.height, force = true); applyFill()
@@ -786,7 +1139,7 @@ class PlayerActivity : Activity() {
         player?.let { p ->
             timeline.durationMs = p.length.coerceAtLeast(0)
             timeline.positionMs = p.time.coerceAtLeast(0)
-            timeView.text = fmtTime(p.time.coerceAtLeast(0))
+            timeView.text = fmtTime(p.time.coerceAtLeast(0)) + " / " + fmtTime(p.length.coerceAtLeast(0))
         }
         root.post { applyFill() }
         // Rotation layout can settle late on some phones: re-apply once
@@ -800,8 +1153,8 @@ class PlayerActivity : Activity() {
     }
 
     private fun buildUi() {
-        // Rotate fix: keep the SAME root + TextureView attached to the window
-        // and rebuild only the overlays. Detaching/re-adding the TextureView
+        // Rotate fix: keep the SAME root + SurfaceView attached to the window
+        // and rebuild only the overlays. Detaching/re-adding the SurfaceView
         // (old code) destroyed its surface, so libVLC showed black for a
         // while after every rotate until it recovered on its own.
         val reuseRoot = ::root.isInitialized && ::playerView.isInitialized && playerView.parent === root
@@ -813,28 +1166,27 @@ class PlayerActivity : Activity() {
         } else {
             root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
             if (::playerView.isInitialized) (playerView.parent as? android.view.ViewGroup)?.removeView(playerView)
-            else playerView = TextureView(this)
+            else playerView = SurfaceView(this)
         }
-        playerView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
-                val sv = savedSurface
-                if (sv != null && sv !== st) { playerView.setSurfaceTexture(sv) }
-                attachVideo()
+        playerView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) { attachVideo() }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                // Surface/config change: libVLC window = new screen
+                // size, then re-centre (applyFill re-sets it too).
+                if (w > 0 && h > 0) setVoutWindowSize(
+                    if (::root.isInitialized && root.width > 0) root.width else w,
+                    if (::root.isInitialized && root.height > 0) root.height else h)
+                root.post { applyFill() }
             }
-            override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
-                // This callback can arrive after applyFill() (fast local
-                // vault files especially) carrying the OLD full-root
-                // size; forcing libVLC's window to it left the picture
-                // small/zoomed/one-sided inside the Fit rect. The rect
-                // is the truth: re-apply it instead.
-                if (rectW > 0 && rectH > 0) root.post { applyFill() }
-                else { setVoutWindowSize(w, h, force = true); root.post { applyFill() } }
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                // New surface starts with a default buffer: forget the
+                // old fixed size or setFixedSize is skipped as "same"
+                // and vertical video renders into a wrong-aspect buffer.
+                lastBufferW = -1; lastBufferH = -1; lastVoutW = -1; lastVoutH = -1
+                detachVideo()
             }
-            override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {
-                savedSurface = st; return false // keep surface across rotate rebuild
-            }
-            override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) {}
-        }
+        })
+        root.setPadding(0, 0, 0, 0)
         root.clipChildren = true; root.clipToPadding = true // Fill overflow is cropped, not drawn over UI
         if (!reuseRoot) {
             root.addView(playerView, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
@@ -842,6 +1194,22 @@ class PlayerActivity : Activity() {
                 if ((r - l) != (orr - ol) || (b - t) != (ob - ot)) root.post { applyFill() }
             }
         }
+
+        // Black cover over the video only: hides the decoder's green
+        // first frame / previous video until real frames flow.
+        val coverWasVisible = blackCover?.visibility == View.VISIBLE
+        blackCover = View(this).apply {
+            setBackgroundColor(Color.BLACK); isClickable = false; isFocusable = false
+            visibility = if (coverWasVisible) View.VISIBLE else View.GONE
+        }
+        root.addView(blackCover, FrameLayout.LayoutParams(-1, -1))
+
+        // Plain black loading screen: nothing spinning/showing.
+        skeletonOverlay = View(this).apply {
+            setBackgroundColor(Color.BLACK); isClickable = false; isFocusable = false
+            visibility = View.GONE
+        }
+        root.addView(skeletonOverlay, FrameLayout.LayoutParams(-1, -1))
 
         // Blue light filter: warm overlay over the VIDEO only (under the
         // gesture layer and controls, never blocks touches, UI stays true).
@@ -1132,7 +1500,7 @@ class PlayerActivity : Activity() {
                 pendingResumeMs = 0; pendingSeekMs = 0
                 pendingSeekAt = System.currentTimeMillis()
                 try { player?.time = 0 } catch (e: Exception) {}
-                timeline.positionMs = 0; timeView.text = fmtTime(0)
+                timeline.positionMs = 0; timeView.text = fmtTime(0) + " / " + fmtTime(player?.length?.coerceAtLeast(0) ?: 0)
                 uris.getOrNull(currentIndex)?.let { u ->
                     val title = titles.getOrNull(currentIndex) ?: ""
                     val ed = getSharedPreferences("evp", MODE_PRIVATE).edit()
@@ -1293,12 +1661,20 @@ class PlayerActivity : Activity() {
 
     // ---------- pinch zoom ----------
     private fun clampZoom() {
-        if (zoomScale <= 1.001f) { zoomScale = 1f; zoomTx = 0f; zoomTy = 0f; return }
-        val maxTx = ((playerView.width * zoomScale - root.width) / 2f).coerceAtLeast(0f)
-        val maxTy = ((playerView.height * zoomScale - root.height) / 2f).coerceAtLeast(0f)
+        // Zoom OUT below normal (down to 50%) stays perfectly centred.
+        if (zoomScale <= 1.001f) { zoomTx = 0f; zoomTy = 0f; return }
+        // Gallery-style pan: drag the zoomed video around, edges stop
+        // at the screen edges (also when the fit rect is narrower
+        // than the screen, e.g. portrait camera video in landscape).
+        val maxTx = kotlin.math.abs(playerView.width * zoomScale - root.width) / 2f
+        val maxTy = kotlin.math.abs(playerView.height * zoomScale - root.height) / 2f
         zoomTx = zoomTx.coerceIn(-maxTx, maxTx); zoomTy = zoomTy.coerceIn(-maxTy, maxTy)
     }
     private fun applyZoom() {
+        // Pivot always the rect centre: a stale pivot from an old rect
+        // size shifted the picture to one side when zooming/Fill changed.
+        if (playerView.width > 0) { playerView.pivotX = playerView.width / 2f
+            playerView.pivotY = playerView.height / 2f }
         clampZoom()
         playerView.scaleX = zoomScale; playerView.scaleY = zoomScale
         playerView.translationX = zoomTx; playerView.translationY = zoomTy
@@ -1306,8 +1682,8 @@ class PlayerActivity : Activity() {
     }
     private fun updateZoomPill() {
         val pill = zoomPill ?: return
-        if (zoomScale > 1.01f && !locked && !isInPictureInPictureMode && !enteringPip) {
-            zoomPillText?.text = "Zoom ${(zoomScale * 100).toInt()}%  ·  Zoom out"
+        if (kotlin.math.abs(zoomScale - 1f) > 0.01f && !locked && !isInPictureInPictureMode && !enteringPip) {
+            zoomPillText?.text = "Zoom ${(zoomScale * 100).toInt()}%  ·  Reset"
             if (pill.visibility != View.VISIBLE) {
                 pill.visibility = View.VISIBLE; pill.alpha = 0f; pill.scaleX = 0.8f; pill.scaleY = 0.8f
                 pill.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(240)
@@ -1415,7 +1791,7 @@ class PlayerActivity : Activity() {
                 }
                 override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
                     val old = zoomScale
-                    val new = (old * d.scaleFactor).coerceIn(1f, 4f)
+                    val new = (old * d.scaleFactor).coerceIn(0.5f, 4f)
                     if (new != old) {
                         // keep the point between the fingers fixed while zooming
                         val cx = root.width / 2f; val cy = root.height / 2f
@@ -1424,7 +1800,7 @@ class PlayerActivity : Activity() {
                         zoomTy = (d.focusY - cy) - ((d.focusY - cy) - zoomTy) * ratio
                         zoomScale = new; applyZoom()
                         showHud(R.drawable.ic_expand, "Zoom ${(zoomScale * 100).toInt()}%",
-                            (zoomScale - 1f) / 3f)
+                            (zoomScale - 0.5f) / 3.5f)
                     }
                     return true
                 }
@@ -1535,7 +1911,7 @@ class PlayerActivity : Activity() {
                         }
                         mode == 2 || mode == 3 || mode == 5 -> hideHudSoon()
                         mode == 4 -> {
-                            if (zoomScale < 1.05f) resetZoom() // tiny pinch snaps back
+                            if (zoomScale in 0.95f..1.05f) resetZoom() // tiny pinch snaps back
                             hideHudSoon()
                         }
                         now - downT < 260 -> {
@@ -1552,8 +1928,8 @@ class PlayerActivity : Activity() {
                                     if (!playing) setControls(true)
                                     mode = 0; return@setOnTouchListener true
                                 }
-                                if (zoomScale > 1.01f) {
-                                    resetZoom(); showHud(R.drawable.ic_expand, "Zoom 100%", 0f)
+                                if (kotlin.math.abs(zoomScale - 1f) > 0.01f) {
+                                    resetZoom(); showHud(R.drawable.ic_expand, "Zoom 100%", 0.14f)
                                     hideHudSoon(); lastTapT = 0
                                     mode = 0; return@setOnTouchListener true
                                 }
@@ -1841,7 +2217,7 @@ class PlayerActivity : Activity() {
         edit.apply()
     }
     /**
-     * Fill scaling done with the TextureView rect itself, not only libVLC
+     * Fill scaling done with the SurfaceView rect itself, not only libVLC
      * ScaleType (SURFACE_FIT_SCREEN left pillarbox side bars on wide
      * screens and only cropped top/bottom):
      *  - Fit (DEFAULT for every video): rect fitted to the video's own
@@ -1861,66 +2237,38 @@ class PlayerActivity : Activity() {
         val rw = root.width; val rh = root.height
         if (rw <= 0 || rh <= 0) { root.post { applyFill() }; return }
         updateVideoSize()
-        val knownRatio = displayRatio > 0f || (videoW > 0 && videoH > 0)
-        val videoRatio = when {
-            displayRatio > 0f -> displayRatio
-            knownRatio -> videoW.toFloat() / videoH
-            else -> 16f / 9f
-        }
-        val screenRatio = rw.toFloat() / rh
-        var w = rw; var h = rh
-        // Size not known yet (just switched video): keep the full,
-        // centred rect instead of guessing 16:9 — a guessed rect left
-        // the next video small / pushed to one side until Vout. Vout
-        // and Playing re-apply with the real size, while alpha is
-        // still 0, so the picture is never seen stretched.
-        if (!knownRatio && (mode == "Fit" || mode == "Fill")) {
-            // w/h stay full-root, centred below
-        } else when (mode) {
-            "Fill" -> {
-                // Cover the WHOLE screen at the video's aspect, centred;
-                // overflow is cropped by the root. +2px so rounding can
-                // never leave a 1px black line on the far edge.
-                if (videoRatio > screenRatio) { h = rh + 2; w = kotlin.math.ceil(rh * videoRatio).toInt() + 2 }
-                else { w = rw + 2; h = kotlin.math.ceil(rw / videoRatio).toInt() + 2 }
-            }
-            "16:9" -> {
-                val ratio = 16f / 9f
-                if (ratio > screenRatio) { w = rw; h = (rw / ratio).toInt() }
-                else { h = rh; w = (rh * ratio).toInt() }
-            }
-            "Fit" -> {
-                // Whole video inside the screen: fit by aspect, black bars
-                // are just the root background around the centred rect.
-                if (videoRatio > screenRatio) { w = rw; h = kotlin.math.round(rw / videoRatio).toInt() }
-                else { h = rh; w = kotlin.math.round(rh * videoRatio).toInt() }
-            }
-            else -> { w = rw; h = rh } // Stretch
-        }
-        w = w.coerceAtLeast(1); h = h.coerceAtLeast(1)
-        rectW = w; rectH = h; rectRootW = rw; rectRootH = rh
-        appliedRatio = if (knownRatio) videoRatio else 0f
+        rectW = rw; rectH = rh; rectRootW = rw; rectRootH = rh
+        appliedRatio = displayRatio
+        // SurfaceView is ALWAYS the full root, centred, never resized
+        // per video. The old custom Fit/Fill rect + setFixedSize(native)
+        // left landscape video small in the middle, square/vertical
+        // pushed to the left and cropped, some videos black/off-screen,
+        // and green decoder glitches. libVLC itself centres the picture
+        // inside the full surface for every aspect (its own player does
+        // exactly this), so Fit shows the WHOLE video as large as the
+        // screen allows, Fill crops to fill, Stretch/16:9 as labelled.
         val lp = playerView.layoutParams as? FrameLayout.LayoutParams
-        if (lp == null || lp.width != w || lp.height != h || lp.gravity != Gravity.CENTER ||
+        if (lp == null || lp.width != -1 || lp.height != -1 || lp.gravity != Gravity.CENTER ||
             lp.leftMargin != 0 || lp.topMargin != 0 || lp.rightMargin != 0 || lp.bottomMargin != 0) {
-            playerView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
+            playerView.layoutParams = FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)
             playerView.requestLayout()
         }
         if (p != null) {
             p.aspectRatio = null
-            // Known ratio: the rect already has the right aspect in
-            // every mode (Fit rect = video aspect), so fill it exactly:
-            // whole video, no crop. Ratio not known yet (metadata and
-            // track both still missing): we apply NOTHING — libVLC
-            // best-fits the whole video centred inside the full rect
-            // itself. SURFACE_FILL here stretched/cropped it until the
-            // real ratio arrived, and forever if it never did.
-            p.videoScale = if (knownRatio || mode == "Stretch" || mode == "16:9")
-                    MediaPlayer.ScaleType.SURFACE_FILL
-                else MediaPlayer.ScaleType.SURFACE_BEST_FIT
-            setVoutWindowSize(w, h)
+            p.videoScale = when (mode) {
+                "Fill" -> MediaPlayer.ScaleType.SURFACE_FIT_SCREEN
+                "Stretch" -> MediaPlayer.ScaleType.SURFACE_FILL
+                "16:9" -> MediaPlayer.ScaleType.SURFACE_16_9
+                else -> MediaPlayer.ScaleType.SURFACE_BEST_FIT // Fit
+            }
+            setVoutWindowSize(rw, rh)
         }
-        if (zoomScale > 1f) applyZoom() // keep pinch zoom clamped after rotate/resize
+        playerView.pivotX = rw / 2f; playerView.pivotY = rh / 2f
+        if (kotlin.math.abs(zoomScale - 1f) <= 0.01f) {
+            zoomTx = 0f; zoomTy = 0f
+            playerView.translationX = 0f; playerView.translationY = 0f
+            playerView.scaleX = 1f; playerView.scaleY = 1f
+        } else applyZoom() // keep pinch zoom clamped after rotate/resize
     }
     private fun setFill(i: Int) {
         fillIndex = i.coerceIn(0, fillModes.size - 1); saveFillIndex(fillIndex)
@@ -1933,12 +2281,19 @@ class PlayerActivity : Activity() {
         // Press-hold: small list, drag to highlight, release to select
         // (plainButton's onDragRaw/onReleaseRaw drive popup.highlightAt/
         // selectAt). Tap a row also works. Four options only.
-        popup.show(anchor, popupList("Fill", fillModes.mapIndexed { i, mode ->
+        val rows = fillModes.mapIndexed { i, mode ->
             popupRow(this, null, mode, i == fillIndex, compact = true) {
                 setFill(i) // remembered for THIS video only
                 popup.dismiss()
             }
-        }, compact = true), 128f)
+        } + listOf(
+            popupRow(this, null, "Zoom out 75%", zoomScale in 0.7f..0.8f, compact = true) {
+                zoomScale = 0.75f; zoomTx = 0f; zoomTy = 0f; applyZoom(); popup.dismiss() },
+            popupRow(this, null, "Zoom out 50%", zoomScale in 0.45f..0.55f, compact = true) {
+                zoomScale = 0.5f; zoomTx = 0f; zoomTy = 0f; applyZoom(); popup.dismiss() },
+            popupRow(this, null, "Zoom 100%", kotlin.math.abs(zoomScale - 1f) <= 0.01f, compact = true) {
+                resetZoom(); popup.dismiss() })
+        popup.show(anchor, popupList("Fill", rows, compact = true), 150f)
     }
 
     private fun toggleFullscreen() {
@@ -1963,6 +2318,7 @@ class PlayerActivity : Activity() {
         if (!Prefs.background(this)) { toast("Background play is off in Settings"); return }
         endHoldSpeed()
         backgroundRequested = true
+        startBackgroundService() // only now: service exists for Background Play
         player?.play()
         toast("Background play on")
         moveTaskToBack(true)
@@ -1993,8 +2349,20 @@ class PlayerActivity : Activity() {
             requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 4)
             toast("Allow storage, then tap Screenshot again"); return
         }
-        val bmp: Bitmap? = try { playerView.bitmap } catch (e: Exception) { null }
-        if (bmp == null) { toast("Screenshot not available for this video"); return }
+        // SurfaceView has no .bitmap; PixelCopy grabs the real surface.
+        val bmp = Bitmap.createBitmap(
+            playerView.width.coerceAtLeast(1), playerView.height.coerceAtLeast(1),
+            Bitmap.Config.ARGB_8888)
+        try {
+            android.view.PixelCopy.request(playerView, bmp, { result ->
+                if (result == android.view.PixelCopy.SUCCESS) saveScreenshot(bmp)
+                else { toast("Screenshot not available for this video")
+                    try { bmp.recycle() } catch (e: Exception) {} }
+            }, handler)
+        } catch (e: Exception) { toast("Screenshot not available for this video") }
+    }
+
+    private fun saveScreenshot(bmp: Bitmap) {
         pool.execute {
             try {
                 val name = "EVP_${System.currentTimeMillis()}.jpg"
@@ -2027,12 +2395,12 @@ class PlayerActivity : Activity() {
         val target = if (dur > 0) targetMs.coerceIn(0, dur) else targetMs.coerceAtLeast(0)
         pendingSeekMs = target; pendingSeekAt = System.currentTimeMillis()
         if (::timeline.isInitialized) timeline.positionMs = target
-        if (::timeView.isInitialized) timeView.text = fmtTime(target)
+        if (::timeView.isInitialized) timeView.text = fmtTime(target) + " / " + fmtTime(player?.length?.coerceAtLeast(0) ?: 0)
         try { p.time = target } catch (e: Exception) {}
     }
 
     private fun onScrub(pos: Long, finished: Boolean, frac: Float) {
-        timeView.text = fmtTime(pos)
+        timeView.text = fmtTime(pos) + " / " + fmtTime(player?.length?.coerceAtLeast(0) ?: 0)
         if (finished) {
             val p = player
             val dur = p?.length?.coerceAtLeast(0) ?: 0
@@ -2090,9 +2458,13 @@ class PlayerActivity : Activity() {
             val col = LinearLayout(this@PlayerActivity).apply { orientation = LinearLayout.VERTICAL }
             rows.forEach { col.addView(it) }
             scroll.addView(col)
-            val cap = if (compact) 150f else if (resources.configuration.orientation ==
-                    android.content.res.Configuration.ORIENTATION_LANDSCAPE) 185f else 320f
-            val rowH = if (compact) 42f else 60f
+            val landscape = resources.configuration.orientation ==
+                    android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            // Tall enough that items are not cut mid-row; the rest
+            // scrolls (finger drag auto-scrolls too).
+            val cap = if (compact) (if (landscape) 216f else 340f)
+                else if (landscape) 238f else 368f
+            val rowH = if (compact) 36f else 46f
             addView(scroll, LinearLayout.LayoutParams(-1,
                 dp(cap).coerceAtMost(dp(rowH) * rows.size + dp(12f))))
         }
@@ -2218,19 +2590,30 @@ class PlayerActivity : Activity() {
 
     private fun equalizerPopup(anchor: View) {
         val p = player ?: return
-        if (equalizer == null) {
-            val saved = getSharedPreferences("evp", MODE_PRIVATE).getInt("eqPreset", -1)
-            equalizer = try {
-                if (saved in 0 until MediaPlayer.Equalizer.getPresetCount())
-                    MediaPlayer.Equalizer.createFromPreset(saved)
-                else MediaPlayer.Equalizer.create()
-            } catch (e: Exception) { null }
-            if (equalizer == null) { toast("Equalizer not available"); return }
-            p.setEqualizer(equalizer)
-        }
-        val eq = equalizer!!
+        // Build the EQ object so sliders/presets can be shown and edited,
+        // but do NOT apply it on open -- sound changes only when On.
+        val eq = ensureEqualizer() ?: run { toast("Equalizer not available"); return }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(popupTitle(this, "Equalizer"))
+        // Title row + On/Off switch (remembered in prefs).
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(popupTitle(this, "Equalizer"),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        val eqSwitch = Switch(this).apply {
+            isChecked = eqEnabled()
+            text = if (isChecked) "On" else "Off"
+            setTextColor(Color.WHITE); textSize = 13f
+            setOnCheckedChangeListener { _, on ->
+                getSharedPreferences("evp", MODE_PRIVATE).edit()
+                    .putBoolean("eqEnabled", on).apply()
+                text = if (on) "On" else "Off"
+                applyEqualizerState() // On: apply now. Off: normal sound.
+                toast(if (on) "Equalizer On" else "Equalizer Off")
+            }
+        }
+        titleRow.addView(eqSwitch)
+        col.addView(titleRow)
         // Preset tap updates THIS popup in place (sliders + highlight).
         // It must never call equalizerPopup() again: reopening replayed the
         // whole waterdrop popup animation on every preset tap.
@@ -2278,7 +2661,7 @@ class PlayerActivity : Activity() {
                         bar.progress = Math.round((amp + 20f) * 10f).coerceIn(0, 400)
                         preset.setAmp(b, amp)
                     }
-                    p.setEqualizer(preset)
+                    if (eqEnabled()) p.setEqualizer(preset)
                 }
                 start()
             }
@@ -2323,7 +2706,8 @@ class PlayerActivity : Activity() {
                             // have replaced it); manual change = custom, so
                             // no preset stays highlighted. No popup reopen.
                             val cur = equalizer ?: return
-                            cur.setAmp(b, pr / 10f - 20f); p.setEqualizer(cur)
+                            cur.setAmp(b, pr / 10f - 20f)
+                            if (eqEnabled()) p.setEqualizer(cur)
                             getSharedPreferences("evp", MODE_PRIVATE).edit()
                                 .putInt("eqPreset", -1).apply()
                             stylePresets(-1)
@@ -2347,7 +2731,7 @@ class PlayerActivity : Activity() {
             bandRow.addView(bandCol)
         }
         col.addView(HorizontalScrollView(this).apply { addView(bandRow) })
-        popup.show(anchor, col, 380f)
+        popup.show(anchor, col, 330f)
     }
 
     /** Fade the warm blue-light overlay to the saved strength. */
@@ -2389,14 +2773,14 @@ class PlayerActivity : Activity() {
             else -> "Sleep Timer"
         }
         popup.show(anchor, popupList(title, opts.map { (m, label) ->
-            popupRow(this, R.drawable.ic_moon, label, m == sleepChoice) {
+            popupRow(this, R.drawable.ic_moon, label, m == sleepChoice, compact = true) {
                 sleepChoice = m; sleepAtEnd = m == -1
                 sleepAt = if (m > 0) System.currentTimeMillis() + m * 60_000L else 0
                 popup.dismiss()
                 toast(when (m) { 0 -> "Sleep timer off"
                     -1 -> "Sleep at end of video"; else -> "Sleep in $label" })
             }
-        }), 280f)
+        }, compact = true), 238f)
     }
 
     /** Cast to TV via Android's system cast / screen mirroring screen. */
@@ -2412,17 +2796,17 @@ class PlayerActivity : Activity() {
 
     private fun playlistPopup(anchor: View) {
         popup.show(anchor, popupList("Playlist", titles.mapIndexed { i, t ->
-            popupRow(this, R.drawable.ic_playlist, t, i == currentIndex) {
+            popupRow(this, R.drawable.ic_playlist, t, i == currentIndex, compact = true) {
                 backgroundRequested = false; loadIndex(i, 0); popup.dismiss()
             }
-        }), 320f)
+        }, compact = true), 272f)
     }
 
     private fun threeDotPopup(anchor: View) {
         handler.removeCallbacks(hideRunnable)
         if (anchor.width == 0 || root.width == 0) { anchor.post { threeDotPopup(anchor) }; return }
         fun row(icon: Int, label: String, action: () -> Unit) =
-            popupRow(this, icon, label, false) { popup.dismiss(); action() }
+            popupRow(this, icon, label, false, compact = true) { popup.dismiss(); action() }
         val rows = mutableListOf(
             row(R.drawable.ic_sliders_horizontal, "Equalizer") { equalizerPopup(anchor) },
             row(R.drawable.ic_speaker_high,
@@ -2476,7 +2860,7 @@ class PlayerActivity : Activity() {
             rows.add(4, row(R.drawable.ic_eye,
                 "Blue Light Filter: ${Prefs.blueLight(this)}") { blueLightPopup(anchor) })
         }
-        popup.show(anchor, popupList("More", rows), 290f)
+        popup.show(anchor, popupList("More", rows, compact = true), 232f)
     }
 
     private fun videoInfo(anchor: View) {
@@ -2500,7 +2884,7 @@ class PlayerActivity : Activity() {
                     t.codec?.takeIf { it.isNotBlank() }).joinToString(" · ")
             }
         }
-        popup.show(anchor, popupList("Video Info", lines.map { infoRow(it) }), 330f)
+        popup.show(anchor, popupList("Video Info", lines.map { infoRow(it) }, compact = true), 282f)
     }
 
     private fun infoRow(text: String) = TextView(this).apply {
@@ -2554,7 +2938,7 @@ class PlayerActivity : Activity() {
             player?.let { p ->
                 timeline.durationMs = p.length.coerceAtLeast(0)
                 timeline.positionMs = p.time.coerceAtLeast(0)
-                timeView.text = fmtTime(p.time.coerceAtLeast(0))
+                timeView.text = fmtTime(p.time.coerceAtLeast(0)) + " / " + fmtTime(p.length.coerceAtLeast(0))
             }
             setControls(true); scheduleHide(); updateZoomPill()
         }
@@ -2647,6 +3031,10 @@ class PlayerActivity : Activity() {
     }
     override fun onPause() {
         super.onPause(); saveProgress(force = true)
+        // Leaving the screen with Audio Only / Background Play chosen:
+        // only then does the foreground service exist.
+        if ((backgroundRequested || audioOnly) && player?.isPlaying == true &&
+            !isInPictureInPictureMode) startBackgroundService()
         endHoldSpeed()
         if (!suppressPauseOnce && !backgroundRequested && !audioOnly &&
             !isInPictureInPictureMode && !enteringPip)
@@ -2681,8 +3069,18 @@ class PlayerActivity : Activity() {
             } catch (e: Exception) {}
         }
         detachVideo()
-        try { savedSurface?.release() } catch (e: Exception) {}; savedSurface = null
-        if (PlayerHolder.player === player) player?.setEventListener(null)
+        if (!backgroundRequested && !audioOnly) {
+            // Playback closed for real: stop the service and STOP the
+            // decoder (buffers/RAM freed, nothing processes in the
+            // background). The engine itself stays preloaded so the
+            // next video starts instantly instead of ~2s loading.
+            stopBackgroundService()
+            try { player?.stop() } catch (e: Exception) {}
+            try { player?.media = null } catch (e: Exception) {}
+            PlayerHolder.currentUri = null
+            if (PlayerHolder.player === player) player?.setEventListener(null)
+            player = null
+        } else if (PlayerHolder.player === player) player?.setEventListener(null)
         super.onDestroy()
     }
 

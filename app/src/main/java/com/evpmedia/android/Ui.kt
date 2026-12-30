@@ -382,7 +382,7 @@ class GlassPopup(private val root: FrameLayout) {
     var onShow: (() -> Unit)? = null
     var onDismiss: (() -> Unit)? = null
 
-    fun show(anchor: View, content: View, widthDp: Float = 300f, alignRight: Boolean = true) {
+    fun show(anchor: View, content: View, widthDp: Float = 256f, alignRight: Boolean = true) {
         dismiss(instant = true)
         val ctx = root.context
         val ov = FrameLayout(ctx).apply {
@@ -393,8 +393,7 @@ class GlassPopup(private val root: FrameLayout) {
         val card = FrameLayout(ctx).apply {
             background = glassBg(ctx, 26f, 178)
             elevation = ctx.dp(14f).toFloat()
-            if (widthDp < 230f) setPadding(ctx.dp(10f), ctx.dp(8f), ctx.dp(10f), ctx.dp(8f))
-            else setPadding(ctx.dp(14f), ctx.dp(12f), ctx.dp(14f), ctx.dp(12f))
+            setPadding(ctx.dp(10f), ctx.dp(9f), ctx.dp(10f), ctx.dp(9f))
             isClickable = true
         }
         card.addView(content)
@@ -428,33 +427,29 @@ class GlassPopup(private val root: FrameLayout) {
         overlay = ov
         onShow?.invoke()
         // morph/spring out of the tapped button itself (iPhone-style)
-        ov.alpha = 0f; ov.animate().alpha(1f).setDuration(200).start()
+        ov.alpha = 0f; ov.animate().alpha(1f).setDuration(220)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
         card.pivotX = (anchorCentre - lp.leftMargin).toFloat()
-        card.scaleX = 0.16f; card.scaleY = 0.07f; card.alpha = 0f // waterdrop: tiny droplet at button
-        card.translationY = (if (below) -ctx.dp(26f) else ctx.dp(34f)).toFloat()
+        card.scaleX = 0.92f; card.scaleY = 0.92f; card.alpha = 0f
+        card.translationY = (if (below) -ctx.dp(14f) else ctx.dp(14f)).toFloat()
         card.post {
             if (overlay !== ov) return@post // dismissed before first frame
-            card.pivotY = if (below) 0f else card.height.toFloat() // morph out of the button
-            card.animate().alpha(1f).setDuration(170).start()
-            // waterdrop morph: width blooms first, height stretches after, jelly overshoot
-            SpringAnimation(card, DynamicAnimation.SCALE_X, 1f).apply {
-                spring.stiffness = 300f; spring.dampingRatio = 0.78f; start()
-            }
-            SpringAnimation(card, DynamicAnimation.SCALE_Y, 1f).apply {
-                spring.stiffness = 210f; spring.dampingRatio = 0.76f; start()
-            }
-            SpringAnimation(card, DynamicAnimation.TRANSLATION_Y, 0f).apply {
-                spring.stiffness = 260f; spring.dampingRatio = 0.82f; start()
-            }
+            card.pivotY = if (below) 0f else card.height.toFloat()
+            // Smooth fade + slide + gentle scale, options cascade below.
+            card.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                .setDuration(260)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(1.5f))
+                .start()
             // rows cascade in, light stagger (capped, stays fast)
-            val inner = content as? ViewGroup
-            if (inner != null) for (i in 0 until inner.childCount) {
-                val row = inner.getChildAt(i)
-                row.alpha = 0f; row.translationY = ctx.dp(14f).toFloat()
+            // Options fade/slide in one by one (also rows inside the
+            // popup's ScrollView, which the old cascade never reached).
+            selectableRows().forEachIndexed { i, row ->
+                row.alpha = 0f; row.translationY = ctx.dp(6f).toFloat()
                 row.animate().alpha(1f).translationY(0f)
-                    .setStartDelay((i * 26).coerceAtMost(180).toLong())
-                    .setDuration(230)
-                    .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                    .setStartDelay((i * 20).coerceAtMost(160).toLong())
+                    .setDuration(240)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator())
+                    .start()
             }
         }
         // drag down to dismiss (rubber)
@@ -500,12 +495,38 @@ class GlassPopup(private val root: FrameLayout) {
             row.foreground = null
         }
     }
-    /** Press-hold drag: highlight the option under the finger. */
+    private var lastAutoScrollAt = 0L
+    /** Press-hold drag: highlight the option under the finger, and
+     *  auto-scroll the list when the finger nears/passes its top or
+     *  bottom edge, so every item is reachable without lifting. */
     fun highlightAt(rawX: Float, rawY: Float) {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoScrollAt > 16) {
+            lastAutoScrollAt = now
+            var scroll: android.widget.ScrollView? = null
+            fun find(v: View) {
+                if (v is android.widget.ScrollView) scroll = v
+                if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i))
+            }
+            overlay?.let { find(it) }
+            scroll?.let { sv ->
+                val rect = android.graphics.Rect()
+                if (sv.getGlobalVisibleRect(rect)) {
+                    val edge = sv.context.dp(54f)
+                    val step = sv.context.dp(9f)
+                    when {
+                        rawY > rect.bottom - edge ->
+                            sv.smoothScrollBy(0, step + ((rawY - (rect.bottom - edge)) / 6f).toInt())
+                        rawY < rect.top + edge ->
+                            sv.smoothScrollBy(0, -step - (((rect.top + edge) - rawY) / 6f).toInt())
+                    }
+                }
+            }
+        }
         val hit = rowAt(rawX, rawY)
         selectableRows().forEach { row ->
             val on = row === hit
-            row.animate().scaleX(if (on) 1.045f else 1f).scaleY(if (on) 1.045f else 1f)
+            row.animate().scaleX(if (on) 1.015f else 1f).scaleY(if (on) 1.015f else 1f)
                 .setDuration(110).start()
             row.foreground = if (on) GradientDrawable().apply {
                 cornerRadius = row.context.cdp(8f).toFloat()
@@ -536,8 +557,8 @@ class GlassPopup(private val root: FrameLayout) {
         ov.animate().alpha(0f).setDuration(190).start()
         // shrink back into a droplet (comment must not sit mid-chain: it
         // used to comment out the alpha/translation/duration after it)
-        card?.animate()?.scaleX(0.22f)?.scaleY(0.10f)?.alpha(0f)
-            ?.translationY(root.context.dp(36f).toFloat())?.setDuration(200)
+        card?.animate()?.scaleX(0.94f)?.scaleY(0.94f)?.alpha(0f)
+            ?.translationY(root.context.dp(12f).toFloat())?.setDuration(200)
             ?.setInterpolator(android.view.animation.AccelerateInterpolator())
             ?.withEndAction { root.removeView(ov) }?.start() ?: root.removeView(ov)
     }
@@ -553,8 +574,8 @@ fun popupRow(ctx: Context, iconRes: Int?, text: String, selected: Boolean,
              compact: Boolean = false, onClick: () -> Unit): LinearLayout {
     val row = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-        if (compact) setPadding(ctx.dp(9f), ctx.dp(7f), ctx.dp(9f), ctx.dp(7f))
-        else setPadding(ctx.dp(10f), ctx.dp(11f), ctx.dp(10f), ctx.dp(11f))
+        if (compact) setPadding(ctx.dp(8f), ctx.dp(6f), ctx.dp(8f), ctx.dp(6f))
+        else setPadding(ctx.dp(9f), ctx.dp(8f), ctx.dp(9f), ctx.dp(8f))
         background = if (selected) GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE; cornerRadius = ctx.cdp(9f).toFloat()
             // Selected = accent colour clearly showing (Appearance accent
@@ -564,15 +585,15 @@ fun popupRow(ctx: Context, iconRes: Int?, text: String, selected: Boolean,
                 Color.red(a), Color.green(a), Color.blue(a)))
         } else glassBg(ctx, 14f, 36)
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-            bottomMargin = ctx.dp(if (compact) 4f else 6f) }
+            bottomMargin = ctx.dp(if (compact) 3f else 4f) }
     }
     if (iconRes != null) row.addView(ImageView(ctx).apply {
         setImageResource(iconRes)
         setColorFilter(if (selected) Prefs.accent(ctx) else Prefs.icon(ctx))
-        layoutParams = LinearLayout.LayoutParams(ctx.dp(20f), ctx.dp(20f)).apply { rightMargin = ctx.dp(10f) }
+        layoutParams = LinearLayout.LayoutParams(ctx.dp(18f), ctx.dp(18f)).apply { rightMargin = ctx.dp(9f) }
     })
     row.addView(TextView(ctx).apply {
-        this.text = text; setTextColor(Prefs.fg(ctx)); textSize = if (compact) 13f else 14.5f
+        this.text = text; setTextColor(Prefs.fg(ctx)); textSize = if (compact) 12.5f else 13.5f
         if (selected) typeface = android.graphics.Typeface.DEFAULT_BOLD
         maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
         layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
@@ -632,6 +653,7 @@ fun bottomNav(ctx: Context, active: Int, onTab: (Int) -> Unit): LinearLayout {
             setTextColor(if (selected) Prefs.fg(ctx) else Prefs.subFg(ctx))
             setPadding(0, ctx.dp(2f), 0, 0)
         })
+        tab.tag = index
         tab.rubberDrag { onTab(index) }
         bar.addView(tab)
     }
@@ -735,4 +757,38 @@ fun skeletonList(ctx: Context, withHeaderCard: Boolean = false): LinearLayout {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = ctx.dp(10f) })
     }
     return col
+}
+
+/** Animate an existing bottom bar to a new active tab in place (no
+ *  rebuild): selected pill springs in with a small icon bounce,
+ *  others settle back. Fast: 220ms, transform-only. */
+fun animateBottomNav(bar: LinearLayout, active: Int) {
+    val ctx = bar.context
+    for (i in 0 until bar.childCount) {
+        val tab = bar.getChildAt(i) as? LinearLayout ?: continue
+        val index = tab.tag as? Int ?: i
+        val selected = index == active
+        val pill = tab.getChildAt(0) as? FrameLayout ?: continue
+        val icon = pill.getChildAt(0) as? ImageView
+        val label = tab.getChildAt(1) as? TextView
+        pill.background = if (selected) GradientDrawable().apply {
+            cornerRadius = ctx.cdp(10f).toFloat(); setColor(Prefs.accent(ctx)) } else null
+        icon?.setColorFilter(if (selected) Prefs.onAccent(ctx) else Prefs.icon(ctx))
+        label?.setTextColor(if (selected) Prefs.fg(ctx) else Prefs.subFg(ctx))
+        pill.animate().cancel(); icon?.animate()?.cancel(); label?.animate()?.cancel()
+        if (selected) {
+            pill.scaleX = 0.72f; pill.scaleY = 0.72f
+            pill.animate().scaleX(1f).scaleY(1f).setDuration(240)
+                .setInterpolator(android.view.animation.OvershootInterpolator(2.2f)).start()
+            icon?.translationY = ctx.dp(5f).toFloat()
+            icon?.animate()?.translationY(0f)?.setDuration(240)
+                ?.setInterpolator(android.view.animation.OvershootInterpolator(2.6f))?.start()
+            label?.alpha = 0.4f
+            label?.animate()?.alpha(1f)?.setDuration(180)?.start()
+        } else {
+            pill.animate().scaleX(0.94f).scaleY(0.94f).setDuration(160).start()
+            icon?.animate()?.translationY(0f)?.setDuration(160)?.start()
+            label?.animate()?.alpha(0.85f)?.setDuration(160)?.start()
+        }
+    }
 }

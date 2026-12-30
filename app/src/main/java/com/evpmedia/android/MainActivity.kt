@@ -30,6 +30,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import java.util.concurrent.Executors
@@ -56,15 +57,18 @@ class MainActivity : Activity() {
     private var searchRow: LinearLayout? = null
     private var searchVisible = false
     private lateinit var subtitle: TextView
-    private var bottomBar: View? = null
+    private var bottomBar: LinearLayout? = null
     private var permissionOverlay: View? = null
     private var videos: List<VideoItem> = emptyList()
     private var loaded = false
     private var tab = 0                 // 0 Home, 1 Library, 2 Folders (3 = Settings activity)
     private var openFolder: String? = null // folderKey of the open folder
+    private var openSeries: String? = null // series key of the open series
     private var openFolderName: String? = null
-    private var gridLimit = 60
+    private var gridLimit = 36
     private var gridLimitKey = ""
+    private var gridTotal = 0 // lazy paging: auto-grow near scroll bottom
+    private var searchDebounce: Runnable? = null
     private var internalLaunch = false // our own player/settings/picker/consent
     private var donationPending = false
     // Update popup comes first on entry: donation waits until the update
@@ -137,7 +141,9 @@ class MainActivity : Activity() {
         tab = (intent?.getIntExtra("tab", 0) ?: 0).coerceIn(0, 2)
         sortMode = Prefs.p(this).getString("librarySort", "date_desc") ?: "date_desc"
         if (sortOptions.none { it.first == sortMode }) sortMode = "date_desc"
+        PlayerHolder.ensureEngine(this) // preload: first video starts fast
         buildShell()
+        if (savedInstanceState == null) showLoadingScreen()
         appearanceSig = currentAppearanceSig()
         render()
         ensurePermission()
@@ -165,7 +171,7 @@ class MainActivity : Activity() {
         // already running arrives here, not in onCreate.
         if (handleViewIntent(intent)) return
         tab = (intent?.getIntExtra("tab", 0) ?: 0).coerceIn(0, 2)
-        openFolder = null; openFolderName = null
+        openFolder = null; openFolderName = null; openSeries = null
         openPrivate = false; privateUnlocked = false
         selecting = false; selectForPrivate = false; selectedUris.clear()
         if (::content.isInitialized) { refreshBottomNav(); renderAnimated() }
@@ -223,6 +229,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        closePreview()
         resumed = false
         // Private re-locks when the user leaves the app. Our own player /
         // settings / picker / share / system-consent launches set
@@ -298,8 +305,19 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun afterTextChanged(t: android.text.Editable?) {
+                    // Debounce: render once after typing pauses (280ms),
+                    // not on every keystroke. Clearing applies instantly.
                     val q = t?.toString()?.trim()?.lowercase() ?: ""
-                    if (q != query) { query = q; render(keepScroll = false) }
+                    searchDebounce?.let { handler.removeCallbacks(it) }
+                    if (q.isEmpty()) {
+                        if (q != query) { query = q; render(keepScroll = false) }
+                    } else {
+                        val r = Runnable {
+                            if (q != query) { query = q; render(keepScroll = false) }
+                        }
+                        searchDebounce = r
+                        handler.postDelayed(r, 280)
+                    }
                 }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -331,6 +349,14 @@ class MainActivity : Activity() {
             }
         }.apply {
             mainScroll = this
+            setOnScrollChangeListener { v, _, scrollY, _, _ ->
+                val sv = v as ScrollView
+                val child = sv.getChildAt(0)
+                if (child != null && gridTotal > gridLimit &&
+                    scrollY + sv.height >= child.height - dp(900f)) {
+                    gridLimit += 36; render()
+                }
+            }
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER // no stretch/bounce of the page
             clipChildren = true; clipToPadding = true
@@ -545,15 +571,19 @@ class MainActivity : Activity() {
 
     /** Tab change always leaves Private/selection behind (no stale state). */
     private fun switchTab(index: Int) {
-        tab = index.coerceIn(0, 2); openFolder = null; openFolderName = null
+        val target = index.coerceIn(0, 2)
+        val dir = when { target > tab -> 1; target < tab -> -1; else -> 0 }
+        tab = target; openFolder = null; openFolderName = null; openSeries = null
         openPlaylist = false; openPrivate = false; privateUnlocked = false
         selecting = false; selectForPrivate = false; selectedUris.clear()
         if (query.isNotEmpty()) { query = ""; if (::searchBox.isInitialized) searchBox.setText("") }
-        refreshBottomNav(); renderAnimated()
+        refreshBottomNav(); renderAnimated(dir)
     }
 
     private fun refreshBottomNav() {
-        bottomBar?.let { shellColumn.removeView(it) }
+        // Reuse the bar and animate the selected pill in place;
+        // rebuilding it every tap killed any animation.
+        bottomBar?.takeIf { it.parent === shellColumn }?.let { animateBottomNav(it, tab); return }
         val bar = bottomNav(this, tab) { index ->
             if (index == 3) {
                 internalLaunch = true; startActivity(Intent(this, SettingsActivity::class.java))
@@ -619,6 +649,14 @@ class MainActivity : Activity() {
      *  Deleting a gallery video still needs Android's own one-tap
      *  system confirmation per delete — Android gives no way to
      *  pre-grant that, and EVP never asks for all-files access. */
+    /** Full file access (All files access): asked ONCE upfront so
+     *  delete/move/copy/new-folder work with ONE confirmation instead
+     *  of Android asking again per file. Special access: granted on
+     *  Android's own settings screen, not a runtime dialog. */
+    private fun hasAllFilesAccess(): Boolean = false // MediaStore consent path
+
+    private fun requestAllFilesAccessUpfront() { /* removed: Play Protect */ }
+
     private fun neededPermissions(): Array<String> {
         val list = mutableListOf(permission())
         if (Build.VERSION.SDK_INT >= 33) list += Manifest.permission.POST_NOTIFICATIONS
@@ -665,6 +703,7 @@ class MainActivity : Activity() {
             // (notifications) once, here at launch, not mid-playback.
             if (!Prefs.p(this).getBoolean("upfrontPermissionsAsked", false) &&
                 neededPermissions().isNotEmpty()) requestUpfrontPermissions()
+            else requestAllFilesAccessUpfront()
         } else render()
         maybeDonation()
     }
@@ -757,7 +796,8 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(req: Int, perms: Array<out String>, res: IntArray) {
         permissionRequestPending = false
-        if (hasVideoPermission()) { dismissPermissionDialog(); loadVideos() }
+        if (hasVideoPermission()) { dismissPermissionDialog(); loadVideos()
+            requestAllFilesAccessUpfront() }
         else if (permissionPermanentlyDenied()) {
             dismissPermissionDialog(); render()
             Toast.makeText(this, "Video access is off for EVP Media. Turn it on in Settings, then come back.",
@@ -768,7 +808,20 @@ class MainActivity : Activity() {
     }
 
     // ---------- gallery ----------
+    private fun rescanFilesystem(then: () -> Unit) {
+        // Real rescan: ask Android media scanner to re-index common
+        // video folders, then re-query MediaStore (unlimited).
+        val base = android.os.Environment.getExternalStorageDirectory()
+        val dirs = listOf("Download","Downloads","DCIM","Movies","Pictures","Video","Videos")
+            .map { java.io.File(base,it).absolutePath }.toTypedArray()
+        var left=dirs.size; try { android.media.MediaScannerConnection.scanFile(this, dirs, null) { _,_ -> if(--left<=0) runOnUiThread { then() } } }
+        catch(e:Exception){ then() }
+    }
     private fun loadVideos(onDone: (() -> Unit)? = null) {
+        if (onDone != null) { rescanFilesystem { loadVideosReal(onDone) }; return }
+        loadVideosReal(null)
+    }
+    private fun loadVideosReal(onDone: (() -> Unit)? = null) {
         val firstLoad = !loaded
         if (firstLoad) runOnUiThread { showSkeleton() }
         val startedAt = System.currentTimeMillis()
@@ -790,6 +843,7 @@ class MainActivity : Activity() {
                 cols += MediaStore.Video.Media.RELATIVE_PATH
                 cols += MediaStore.Video.Media.WIDTH
                 cols += MediaStore.Video.Media.HEIGHT
+                cols += "orientation" // rotation degrees (API 29+)
             } else {
                 @Suppress("DEPRECATION") cols += MediaStore.Video.Media.DATA
             }
@@ -811,6 +865,7 @@ class MainActivity : Activity() {
                     val iRel = if (Build.VERSION.SDK_INT >= 29) idx(MediaStore.Video.Media.RELATIVE_PATH) else -1
                     val iW = if (Build.VERSION.SDK_INT >= 29) idx(MediaStore.Video.Media.WIDTH) else -1
                     val iH = if (Build.VERSION.SDK_INT >= 29) idx(MediaStore.Video.Media.HEIGHT) else -1
+                    val iRot = if (Build.VERSION.SDK_INT >= 29) idx("orientation") else -1
                     while (c.moveToNext()) {
                         val id = c.getLong(iId)
                         val rel = if (iRel >= 0) c.getString(iRel) else null
@@ -825,13 +880,20 @@ class MainActivity : Activity() {
                             ?: "Videos"
                         val folderKey = rel?.trim('/')?.ifEmpty { null }
                             ?: parentPath ?: folder
+                        // MediaStore width/height are the STORED (pre-rotation)
+                        // size: a vertical camera video is 1920x1080 + 90deg.
+                        // Swap to the DISPLAY size here, once, so preview
+                        // popup / cards / player all see the real shape.
+                        var vw = if (iW >= 0) c.getInt(iW) else 0
+                        var vh = if (iH >= 0) c.getInt(iH) else 0
+                        val vrot = if (iRot >= 0) c.getInt(iRot) else 0
+                        if (vrot == 90 || vrot == 270) { val t = vw; vw = vh; vh = t }
                         out += VideoItem(
                             Uri.withAppendedPath(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id.toString()),
                             c.getString(iName) ?: "Video", folder,
                             if (iDur >= 0) c.getLong(iDur) else 0, id,
                             if (iSize >= 0) c.getLong(iSize) else 0,
-                            if (iW >= 0) c.getInt(iW) else 0,
-                            if (iH >= 0) c.getInt(iH) else 0,
+                            vw, vh,
                             dateModified = if (iDate >= 0) c.getLong(iDate) else 0,
                             folderKey = folderKey)
                     }
@@ -1002,18 +1064,22 @@ class MainActivity : Activity() {
     // ---------- rendering ----------
     /** Grid with a Show more button instead of silently hiding past 60. */
     private fun addPagedGrid(items: List<VideoItem>, key: String) {
-        if (key != gridLimitKey) { gridLimitKey = key; gridLimit = 60 }
+        // Lazy load: only the first page of cards/thumbnails is built;
+        // scrolling near the bottom grows the page automatically
+        // (button kept as a fallback). Fewer views = faster open.
+        if (key != gridLimitKey) { gridLimitKey = key; gridLimit = 36 }
+        gridTotal = items.size
         content.addView(videoGrid(items.take(gridLimit)))
         if (items.size > gridLimit) {
             content.addView(noteText("Showing $gridLimit of ${items.size} videos"))
             content.addView(openFileButton().apply {
                 text = "Show more videos"
                 setOnClickListener(null)
-                rubberDrag { gridLimit += 60; render() } })
+                rubberDrag { gridLimit += 36; render() } })
         }
     }
 
-    private fun render(keepScroll: Boolean = true) {
+    private fun render(keepScroll: Boolean = true, animateIn: Boolean = true) {
         if (!::content.isInitialized) return
         val savedScrollY = if (keepScroll) (mainScroll?.scrollY ?: 0) else 0
         // Locked private must never render its grid, whatever set the flags.
@@ -1029,10 +1095,14 @@ class MainActivity : Activity() {
             // not snap it back up — finishPullRefresh springs it home.
             if (!pullRefreshing) content.translationY = 0f
         }
-        else {
+        else if (animateIn) {
             content.alpha = 0.35f; content.translationY = dp(10f).toFloat()
             content.animate().alpha(1f).translationY(0f).setDuration(240)
                 .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        } else {
+            // renderAnimated drives the one transition; starting a
+            // second fade here made tab switches look like a reload.
+            content.alpha = 1f; content.translationX = 0f; content.translationY = 0f
         }
         if (savedScrollY > 0) mainScroll?.post { mainScroll?.scrollTo(0, savedScrollY) }
         if (selecting) content.addView(selectionBar())
@@ -1043,7 +1113,7 @@ class MainActivity : Activity() {
         when {
             openPrivate -> {
                 val items = privateItems()
-                content.addView(sectionHeader("‹ Private Folder", "Lock now") {
+                content.addView(backHeader("Private Folder", "Lock now") {
                     privateUnlocked = false; openPrivate = false; renderAnimated() })
                 content.addView(noteText(
                     "These videos are moved inside EVP Media and deleted from your " +
@@ -1100,7 +1170,7 @@ class MainActivity : Activity() {
             }
             openPlaylist -> {
                 val items = savedPlaylist()
-                content.addView(sectionHeader("‹ Playlist", "${items.size} videos") {
+                content.addView(backHeader("Playlist", "${items.size} videos") {
                     openPlaylist = false; renderAnimated() })
                 if (items.isEmpty()) {
                     content.addView(emptyCard("Playlist is empty. In the player, tap ⋮ → Add to Playlist."))
@@ -1115,11 +1185,20 @@ class MainActivity : Activity() {
                 if (items.isEmpty()) content.addView(emptyCard("No videos found for “$query”."))
                 else addPagedGrid(items, "search:$query:$sortMode")
             }
+            openSeries != null -> {
+                val group = seriesGroups(visible).firstOrNull { it.first == openSeries }
+                val items = group?.second ?: emptyList()
+                content.addView(backHeader(
+                    group?.third ?: "Series", "${items.size} episodes") {
+                    openSeries = null; renderAnimated() })
+                if (items.isEmpty()) content.addView(emptyCard("No episodes found."))
+                else addPagedGrid(items, "series:$openSeries")
+            }
             openFolder != null -> {
                 val items = sorted(visible.filter {
                     it.folderKey.ifEmpty { it.folder } == openFolder })
-                content.addView(sectionHeader(
-                    "‹ ${openFolderName ?: items.firstOrNull()?.folder ?: openFolder}",
+                content.addView(backHeader(
+                    openFolderName ?: items.firstOrNull()?.folder ?: openFolder ?: "Folder",
                     "${items.size} videos") {
                     openFolder = null; openFolderName = null; renderAnimated() })
                 if (items.isEmpty()) content.addView(emptyCard("No videos in this folder."))
@@ -1135,13 +1214,26 @@ class MainActivity : Activity() {
             tab == 2 -> {   // Folders (iPhone)
                 content.addView(sectionHeader(Prefs.t(this, "folders"),
                     "Sort: ${sortLabel()}") { sortDialog() })
+                val series = seriesGroups(visible)
+                if (series.isNotEmpty()) {
+                    content.addView(sectionHeader("Series", "${series.size} series") {})
+                    content.addView(folderGrid(series.map { (key, eps, name) ->
+                        Triple(name, "${eps.size} episodes", eps.firstOrNull()) to
+                            { openSeries = key; renderAnimated() }
+                    }))
+                    content.addView(sectionHeader(Prefs.t(this, "folders"), "") {})
+                }
                 val folders = sortedFolders(visible
                     .groupBy { it.folderKey.ifEmpty { it.folder } }.entries
                     .map { java.util.AbstractMap.SimpleEntry(
                         it.value.first().folder, it.value) })
                 if (folders.isEmpty()) content.addView(emptyCard(
                     "No folders yet. Allow video access, or tap Open to pick a file."))
-                else folders.forEach { (name, vids) -> content.addView(folderRow(name, vids)) }
+                else content.addView(folderGrid(folders.map { (name, vids) ->
+                    Triple(name, "${vids.size} videos", vids.firstOrNull()) to
+                        { openFolder = vids.firstOrNull()?.folderKey?.ifEmpty { name } ?: name
+                          openFolderName = name; renderAnimated() }
+                }))
             }
             else -> renderHome()
         }
@@ -1243,6 +1335,40 @@ class MainActivity : Activity() {
                 prefs.getLong("last_ts", 0))
         }
         return out.sortedByDescending { it.first }.map { it.second }
+    }
+
+    /** Folder/series/playlist header with a REAL visible back button.
+     *  Before, only the small right-side count text was tappable and the
+     *  "‹ Folder" title did nothing, so there was no way back on screen. */
+    private fun backHeader(title: String, action: String, onBack: () -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(18f), 0, dp(12f))
+        }
+        row.addView(FrameLayout(this).apply {
+            background = glassBg(this@MainActivity, 22f, 90); cardShadow(8f)
+            layoutParams = LinearLayout.LayoutParams(dp(44f), dp(44f))
+            contentDescription = "Back"
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_caret_left)
+                setColorFilter(Prefs.fg(this@MainActivity))
+                layoutParams = FrameLayout.LayoutParams(dp(24f), dp(24f), Gravity.CENTER)
+            })
+            rubberDrag { onBack() }
+        })
+        row.addView(TextView(this).apply {
+            text = title; setTextColor(Prefs.fg(this@MainActivity)); textSize = 21f
+            typeface = Typeface.DEFAULT_BOLD; maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(12f), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            rubberDrag { onBack() }
+        })
+        row.addView(TextView(this).apply {
+            text = action; setTextColor(Prefs.subFg(this@MainActivity)); textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD; setPadding(dp(8f), dp(4f), 0, dp(4f))
+        })
+        return row
     }
 
     private fun sectionHeader(title: String, action: String, onAction: () -> Unit): LinearLayout {
@@ -1521,14 +1647,18 @@ class MainActivity : Activity() {
             // play exactly it, never the first library video.
             val queue = if (idx >= 0) visible else listOf(item)
             startPlayer(queue.map { it.uri }, if (idx >= 0) idx else 0,
-                queue.map { it.title })
+                queue.map { it.title }, queue.map { it.width to it.height })
         }
         return card
     }
 
     private fun videoGrid(items: List<VideoItem>): LinearLayout {
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val cols = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 4 else 2
+        // Responsive: columns follow real width (phone/tablet/foldable/
+        // split-screen), not just portrait vs landscape.
+        val widthDp = resources.configuration.screenWidthDp
+        val cols = when { widthDp >= 900 -> 5; widthDp >= 600 -> 4
+            widthDp >= 480 -> 3; else -> 2 }
         items.chunked(cols).forEach { pair ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1593,6 +1723,8 @@ class MainActivity : Activity() {
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(2f), dp(8f), 0, 0)
+            // Reserve exact height: cards never jump when text/thumb lands.
+            layoutParams = LinearLayout.LayoutParams(-1, dp(34f))
         }
         titleRow.addView(TextView(this).apply {
             text = item.title; setTextColor(Prefs.fg(this@MainActivity)); textSize = 13.5f
@@ -1600,10 +1732,18 @@ class MainActivity : Activity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        if (!selecting) titleRow.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_dots_three_vertical)
-            setColorFilter(Prefs.subFg(this@MainActivity))
-            layoutParams = LinearLayout.LayoutParams(dp(18f), dp(18f))
+        if (!selecting) titleRow.addView(FrameLayout(this).apply {
+            // Small, tidy three-dot: tiny icon in a neat 26dp circle,
+            // still an easy touch target.
+            background = glassBg(this@MainActivity, 13f, 46)
+            layoutParams = LinearLayout.LayoutParams(dp(26f), dp(26f)).apply {
+                leftMargin = dp(6f) }
+            contentDescription = "Video options"
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_dots_three_vertical)
+                setColorFilter(Prefs.subFg(this@MainActivity))
+                layoutParams = FrameLayout.LayoutParams(dp(13f), dp(13f), Gravity.CENTER)
+            })
             rubberDrag { videoMenu(item, queue) }
         })
         card.addView(titleRow)
@@ -1617,16 +1757,176 @@ class MainActivity : Activity() {
             setPadding(dp(2f), dp(1f), 0, 0); maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
-        card.rubberDrag {
+        card.rubberDrag(
+            onHold = { if (!selecting) showPreview(item) },
+            onReleaseRaw = { _, _ -> closePreview(); true }
+        ) {
             if (selecting) {
                 val key = item.uri.toString()
+                // Optimistic UI: selection state flips instantly on tap.
                 if (key in selectedUris) selectedUris.remove(key) else selectedUris.add(key)
                 render()
             } else startPlayer(queue.map { it.uri },
                 queue.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0),
-                queue.map { it.title })
+                queue.map { it.title }, queue.map { it.width to it.height })
         }
         return card
+    }
+
+    // ---------- Instagram-style long-press preview ----------
+    private var previewOverlay: View? = null
+    private var previewView: VideoView? = null
+    private fun showPreview(item: VideoItem) {
+        closePreview(instant = true)
+        val overlay = FrameLayout(this).apply {
+            tag = "previewOverlay"
+            setBackgroundColor(Color.argb(165, 0, 0, 0))
+            isClickable = false
+        }
+        val dm = resources.displayMetrics
+        // Popup shape = the video's own shape: vertical video gets a
+        // tall popup, 1:1 square, 4:3 / 16:9 wide. Bounded so it is
+        // never fullscreen. Corrected below by thumbnail/metadata if
+        // the library size was stored pre-rotation.
+        fun frameSize(ratio: Float): Pair<Int, Int> {
+            var w = (dm.widthPixels * 0.88f).toInt()
+            var h = (w / ratio).toInt()
+            val maxH = (dm.heightPixels * 0.62f).toInt()
+            if (h > maxH) { h = maxH; w = (h * ratio).toInt() }
+            return w.coerceAtLeast(dp(160f)) to h.coerceAtLeast(dp(120f))
+        }
+        var ratio = if (item.width > 0 && item.height > 0)
+            item.width.toFloat() / item.height else 16f / 9f
+        var (w, h) = frameSize(ratio)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = solidPopupBg(this@MainActivity, 22f); elevation = dp(24f).toFloat()
+            setPadding(dp(8f), dp(8f), dp(8f), dp(10f))
+        }
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, cdp(16f).toFloat())
+                }
+            }
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(w, h)
+        }
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        fun applyRatio(r: Float) {
+            if (r <= 0f || kotlin.math.abs(r - ratio) <= ratio * 0.02f) return
+            ratio = r
+            val (nw, nh) = frameSize(r)
+            val ow = frame.width; val oh = frame.height
+            if (ow <= 0 || oh <= 0 || (ow == nw && oh == nh)) {
+                frame.layoutParams = LinearLayout.LayoutParams(nw, nh)
+                frame.requestLayout(); return
+            }
+            // Glide to the video's real shape instead of jumping.
+            android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 200
+                interpolator = android.view.animation.DecelerateInterpolator()
+                addUpdateListener {
+                    val f = it.animatedFraction
+                    frame.layoutParams = LinearLayout.LayoutParams(
+                        (ow + (nw - ow) * f).toInt(), (oh + (nh - oh) * f).toInt())
+                    frame.requestLayout()
+                }
+                start()
+            }
+        }
+        // Thumbnail bitmap is rotation-applied: its shape is the truth.
+        loadThumb(thumb, item, 720, 720) { bmp ->
+            if (bmp.height > 0) applyRatio(bmp.width.toFloat() / bmp.height)
+        }
+        // Metadata (width/height + rotation) as second opinion for
+        // formats whose thumbnail is missing/odd.
+        pool.execute {
+            var mw = 0; var mh = 0; var mrot = 0
+            try {
+                val r = android.media.MediaMetadataRetriever()
+                try {
+                    if (item.uri.scheme == "file") r.setDataSource(item.uri.path)
+                    else r.setDataSource(this@MainActivity, item.uri)
+                    mw = r.extractMetadata(android.media.MediaMetadataRetriever
+                        .METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    mh = r.extractMetadata(android.media.MediaMetadataRetriever
+                        .METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    mrot = r.extractMetadata(android.media.MediaMetadataRetriever
+                        .METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                } finally { try { r.release() } catch (e: Exception) {} }
+            } catch (e: Exception) {}
+            if (mrot == 90 || mrot == 270) { val t = mw; mw = mh; mh = t }
+            if (mw > 0 && mh > 0) runOnUiThread {
+                if (previewOverlay != null) applyRatio(mw.toFloat() / mh)
+            }
+        }
+        frame.addView(thumb)
+        val vv = VideoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            setOnPreparedListener { mp ->
+                mp.isLooping = true
+                try { mp.setVolume(0.7f, 0.7f) } catch (e: Exception) {}
+                start()
+            }
+            setOnErrorListener { _, _, _ -> true } // keep thumbnail, never crash
+        }
+        previewView = vv
+        frame.addView(vv)
+        card.addView(frame)
+        card.addView(TextView(this).apply {
+            text = item.title; setTextColor(Prefs.fg(this@MainActivity)); textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD; maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(6f), dp(10f), dp(6f), 0)
+        })
+        card.addView(TextView(this).apply {
+            text = listOfNotNull(item.folder, fmtTime(item.durationMs))
+                .joinToString(" · ")
+            setTextColor(Prefs.subFg(this@MainActivity)); textSize = 12f
+            setPadding(dp(6f), dp(2f), dp(6f), 0); maxLines = 1
+        })
+        overlay.addView(card, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        previewOverlay = overlay
+        rootFrame.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        overlay.alpha = 0f
+        card.alpha = 0f
+        card.scaleX = 0.9f; card.scaleY = 0.9f
+        card.translationY = dp(18f).toFloat()
+        overlay.animate().alpha(1f).setDuration(200)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+            .setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+        try { vv.setVideoURI(item.uri) } catch (e: Exception) {}
+    }
+    private fun closePreview(instant: Boolean = false) {
+        val overlay = previewOverlay ?: return
+        previewOverlay = null
+        val vv = previewView; previewView = null
+        if (instant) {
+            try { vv?.stopPlayback() } catch (e: Exception) {}
+            overlay.animate().cancel(); rootFrame.removeView(overlay); return
+        }
+        // Pause (keeps the last frame) instead of stopPlayback (black
+        // flash), shrink + fade the card out with the dim, then remove.
+        try { vv?.pause() } catch (e: Exception) {}
+        val card = (overlay as? android.view.ViewGroup)?.getChildAt(0)
+        overlay.animate().cancel()
+        card?.animate()?.cancel()
+        card?.animate()?.alpha(0f)?.scaleX(0.9f)?.scaleY(0.9f)
+            ?.translationY(dp(14f).toFloat())?.setDuration(180)
+            ?.setInterpolator(android.view.animation.AccelerateInterpolator())?.start()
+        overlay.animate().alpha(0f).setDuration(190)
+            .setInterpolator(android.view.animation.AccelerateInterpolator())
+            .withEndAction {
+                try { vv?.stopPlayback() } catch (e: Exception) {}
+                rootFrame.removeView(overlay)
+            }.start()
     }
 
     private fun loadThumb(img: ImageView, item: VideoItem, w: Int, h: Int,
@@ -1637,7 +1937,20 @@ class MainActivity : Activity() {
             img.alpha = 1f; img.setImageBitmap(cached); onLoaded?.invoke(cached); return
         }
         img.alpha = 0f
-        pool.execute {
+        // Lazy load: off-screen thumbnails wait until the card is near
+        // the viewport instead of all loading at once on open.
+        fun nearViewport(): Boolean {
+            if (!img.isAttachedToWindow) return false
+            val r = android.graphics.Rect()
+            if (!img.getGlobalVisibleRect(r)) {
+                val loc = IntArray(2); img.getLocationOnScreen(loc)
+                val screenH = resources.displayMetrics.heightPixels
+                return loc[1] in -dp(900f)..(screenH + dp(900f))
+            }
+            return true
+        }
+        var started = false
+        fun startLoad() { if (started) return; started = true; pool.execute {
             val bmp: Bitmap? = try {
                 if (item.uri.scheme == "file") {
                     val r = android.media.MediaMetadataRetriever()
@@ -1667,6 +1980,25 @@ class MainActivity : Activity() {
                         img.animate().alpha(1f).setDuration(180).start()
                     }
                 }
+            }
+        } }
+        img.post {
+            if (nearViewport()) startLoad()
+            else {
+                val listener = object : android.view.ViewTreeObserver.OnScrollChangedListener {
+                    override fun onScrollChanged() {
+                        if (nearViewport()) {
+                            img.viewTreeObserver.removeOnScrollChangedListener(this)
+                            startLoad()
+                        }
+                    }
+                }
+                img.viewTreeObserver.addOnScrollChangedListener(listener)
+                // Failsafe: never leave a thumbnail unloaded.
+                handler.postDelayed({
+                    img.viewTreeObserver.removeOnScrollChangedListener(listener)
+                    if (img.tag == item.id && img.drawable == null) startLoad()
+                }, 4000)
             }
         }
     }
@@ -1717,7 +2049,8 @@ class MainActivity : Activity() {
 
     // ---------- menus / dialogs ----------
     private fun menuOverlay(rows: List<Pair<Int, Pair<String, () -> Unit>>>, solid: Boolean = false,
-                            title: String? = null, topRight: Boolean = false) {
+                            title: String? = null, topRight: Boolean = false,
+                            danger: Pair<String, () -> Unit>? = null) {
         if (!::rootFrame.isInitialized) return
         if (rootFrame.findViewWithTag<View>("menuOverlay") != null) return
         val overlay = FrameLayout(this).apply {
@@ -1752,6 +2085,30 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(-1,
                 maxRowsH.coerceAtMost(dp(56f) * rows.size + dp(8f)))
         })
+        // Separate big red danger button (e.g. Delete with dustbin),
+        // clearly apart from the normal options.
+        if (danger != null) {
+            card.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    cornerRadius = cdp(16f).toFloat()
+                    setColor(Color.rgb(214, 40, 40)) }
+                setPadding(dp(16f), dp(15f), dp(16f), dp(15f))
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                    .apply { topMargin = dp(12f); bottomMargin = dp(6f) }
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_trash)
+                    setColorFilter(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(dp(24f), dp(24f))
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = danger.first; setTextColor(Color.WHITE)
+                    textSize = 16.5f; typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(10f), 0, 0, 0)
+                })
+                rubberDrag { rootFrame.removeView(overlay); danger.second() }
+            })
+        }
         val lp = if (topRight) FrameLayout.LayoutParams(dp(300f), -2, Gravity.TOP or Gravity.END)
             .apply { topMargin = dp(74f); rightMargin = dp(16f) }
             else FrameLayout.LayoutParams(dp(300f), -2, Gravity.CENTER)
@@ -1779,7 +2136,7 @@ class MainActivity : Activity() {
             selecting = true; selectedUris.clear(); render(keepScroll = false) }),
         R.drawable.ic_screencast to ("Cast to TV" to { castToTv() }),
         R.drawable.ic_sliders_horizontal to (Prefs.t(this, "sort") to { sortDialog() }),
-        R.drawable.ic_arrows_clockwise to (Prefs.t(this, "refresh") to { loadVideos() }),
+        R.drawable.ic_arrows_clockwise to (Prefs.t(this, "refresh") to { loadVideos {} }), // unlimited refresh, no cooldown
         R.drawable.ic_palette to (Prefs.t(this, "appearance") to {
             internalLaunch = true; startActivity(Intent(this, SettingsActivity::class.java))
                 @Suppress("DEPRECATION") overridePendingTransition(R.anim.enter_right, R.anim.exit_left) }),
@@ -1795,25 +2152,24 @@ class MainActivity : Activity() {
     ), solid = true, title = "EVP Media", topRight = true)
 
     private fun videoMenu(item: VideoItem, queue: List<VideoItem>) {
+        // Only the important options, simple words anyone understands.
+        // Delete is separate: big red dustbin button below the list.
         val priv = isPrivate(item)
         menuOverlay(listOf(
-            R.drawable.ic_play to (Prefs.t(this, "play") to {
-                startPlayer(queue.map { it.uri },
-                    queue.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0),
-                    queue.map { it.title }) }),
             R.drawable.ic_check to ("Select videos" to {
-                selecting = true; selectedUris.clear()
-                selectedUris.add(item.uri.toString()); render() }),
+                selecting = true; selectForPrivate = false
+                selectedUris.clear(); selectedUris.add(item.uri.toString())
+                render() }),
+            R.drawable.ic_folder to ("Move to another folder" to { folderPicker(item, move = true) }),
+            R.drawable.ic_share to ("Copy to another folder" to { folderPicker(item, move = false) }),
+            R.drawable.ic_share to (Prefs.t(this, "share") to { shareVideo(item) }),
             R.drawable.ic_lock to ((if (priv) "Remove from Private Folder"
                 else "Hide in Private Folder") to {
                 if (priv) removeVideosFromPrivate(listOf(item))
                 else hideVideosToPrivate(listOf(item)) }),
-            R.drawable.ic_playlist to (Prefs.t(this, "addPlaylist") to { addToPlaylist(item) }),
-            R.drawable.ic_share to (Prefs.t(this, "share") to { shareVideo(item) }),
-            R.drawable.ic_info to (Prefs.t(this, "videoInfo") to { videoInfoDialog(item) }),
-            R.drawable.ic_folder to (Prefs.t(this, "rename") to { renameDialog(item) }),
-            R.drawable.ic_x to (Prefs.t(this, "delete") to { deleteDialog(item) })
-        ), solid = true, title = item.title)
+            R.drawable.ic_info to (Prefs.t(this, "videoInfo") to { videoInfoDialog(item) })
+        ), solid = true, title = item.title,
+            danger = Prefs.t(this, "delete") to { deleteDialog(item) })
     }
 
     private fun addToPlaylist(item: VideoItem) {
@@ -1917,13 +2273,65 @@ class MainActivity : Activity() {
     private fun deleteDialog(item: VideoItem) = deleteDialog(listOf(item))
 
     private fun deleteDialog(items: List<VideoItem>) {
+        // Delete tap goes STRAIGHT to this Delete/Cancel confirmation:
+        // big red Phosphor Fill trash icon, red Delete, plain Cancel.
+        if (rootFrame.findViewWithTag<View>("deleteOverlay") != null) return
         val what = if (items.size == 1) items[0].title else "${items.size} videos"
-        menuOverlay(listOf(
-            R.drawable.ic_x to ("${Prefs.t(this, "delete")} from phone: $what" to {
-                deleteVideos(items) }),
-            R.drawable.ic_check to ("Keep video" to {})
-        ), solid = true, title = "Delete from phone? The file is removed " +
-            "from your phone, not just from EVP Media.")
+        val overlay = FrameLayout(this).apply {
+            tag = "deleteOverlay"
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            setOnClickListener { rootFrame.removeView(this) }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            background = solidPopupBg(this@MainActivity, 28f); cardShadow(22f)
+            setPadding(dp(22f), dp(24f), dp(22f), dp(18f)); isClickable = true
+        }
+        card.addView(FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(36, 214, 40, 40)) }
+            layoutParams = LinearLayout.LayoutParams(dp(84f), dp(84f))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_trash) // Phosphor Fill (filled)
+                setColorFilter(Color.rgb(214, 40, 40))
+                layoutParams = FrameLayout.LayoutParams(dp(46f), dp(46f), Gravity.CENTER)
+            })
+        })
+        card.addView(TextView(this).apply {
+            text = "Delete from phone?"; gravity = Gravity.CENTER
+            setTextColor(Prefs.fg(this@MainActivity)); textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(16f), 0, 0)
+        })
+        card.addView(TextView(this).apply {
+            text = "$what\nThe file is removed from your phone, not just from EVP Media."
+            gravity = Gravity.CENTER; setTextColor(Prefs.subFg(this@MainActivity))
+            textSize = 13.5f; setPadding(0, dp(8f), 0, dp(18f))
+        })
+        fun confirmBtn(label: String, red: Boolean, run: () -> Unit) = TextView(this).apply {
+            text = label; gravity = Gravity.CENTER; textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (red) Color.WHITE else Prefs.fg(this@MainActivity))
+            background = GradientDrawable().apply {
+                cornerRadius = cdp(16f).toFloat()
+                setColor(if (red) Color.rgb(214, 40, 40)
+                    else if (Prefs.isDark(this@MainActivity)) Color.rgb(52, 52, 52)
+                    else Color.rgb(232, 232, 232)) }
+            setPadding(dp(16f), dp(15f), dp(16f), dp(15f))
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+                .apply { if (!red) topMargin = dp(10f) }
+            rubberDrag { rootFrame.removeView(overlay); run() }
+        }
+        card.addView(confirmBtn(Prefs.t(this, "delete"), true) { deleteVideos(items) })
+        card.addView(confirmBtn("Cancel", false) {})
+        overlay.addView(card, FrameLayout.LayoutParams(dp(320f), -2, Gravity.CENTER))
+        rootFrame.addView(overlay)
+        overlay.alpha = 0f; overlay.animate().alpha(1f).setDuration(180).start()
+        card.scaleX = 0.7f; card.scaleY = 0.7f; card.alpha = 0f
+        card.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(340)
+            .setInterpolator(android.view.animation.OvershootInterpolator(1.2f)).start()
     }
 
     private var pendingDeleteItems: List<VideoItem> = emptyList()
@@ -1957,6 +2365,18 @@ class MainActivity : Activity() {
             if (ok) done += item
         }
         if (gallery.isEmpty()) { finishDelete(done, items.size); return }
+        if (hasAllFilesAccess()) {
+            // All files access: delete directly, no second Android prompt.
+            gallery.forEach { item ->
+                val path = realPathOf(item)
+                val fileGone = path != null &&
+                    try { java.io.File(path).delete() } catch (e: Exception) { false }
+                val rowGone = try { contentResolver.delete(item.uri, null, null) > 0 }
+                    catch (e: Exception) { false }
+                if (fileGone || rowGone) done += item
+            }
+            finishDelete(done, items.size); return
+        }
         when {
             Build.VERSION.SDK_INT >= 30 -> {
                 pendingDeleteItems = gallery
@@ -2018,6 +2438,287 @@ class MainActivity : Activity() {
                 "Not deleted — permission was not given", Toast.LENGTH_LONG).show()
         }
         loadVideos(); render()
+    }
+
+
+    // ---------- file management: move / copy / new folder ----------
+    private var pendingMove: Pair<VideoItem, String>? = null
+
+    /** Relative folder (DCIM/Camera) for an item, from any stored form. */
+    private fun relativeFolderOf(item: VideoItem): String {
+        var k = item.folderKey.trim().trim('/')
+        val root = android.os.Environment.getExternalStorageDirectory().absolutePath
+        if (k.startsWith(root)) k = k.removePrefix(root).trim('/')
+        if (k.startsWith("/")) k = k.substringAfterLast("/0/", k.trim('/'))
+        return k.ifEmpty { "Movies" }
+    }
+
+    private fun knownFolders(): List<String> {
+        val fromVideos = videos.map { relativeFolderOf(it) }
+        val created = (Prefs.p(this).getString("createdFolders", "") ?: "")
+            .lines().filter { it.isNotBlank() }
+        return (created + fromVideos).distinct()
+            .sortedBy { it.lowercase() }
+    }
+
+    private fun realPathOf(item: VideoItem): String? {
+        if (item.uri.scheme == "file") return item.uri.path
+        try {
+            contentResolver.query(item.uri,
+                arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.let { if (it.isNotBlank()) return it }
+            }
+        } catch (e: Exception) {}
+        val rel = relativeFolderOf(item)
+        val f = java.io.File(android.os.Environment.getExternalStorageDirectory(),
+            "$rel/${item.title}")
+        return if (f.exists()) f.absolutePath else null
+    }
+
+    private fun folderPicker(item: VideoItem, move: Boolean) {
+        val rows = mutableListOf<Pair<Int, Pair<String, () -> Unit>>>()
+        rows += R.drawable.ic_plus to ("Create new folder…" to {
+            newFolderDialog(item, move) })
+        knownFolders().forEach { rel ->
+            rows += R.drawable.ic_folder to
+                ("${rel.substringAfterLast('/')}  ·  $rel" to {
+                    if (move) moveVideoTo(item, rel) else copyVideoTo(item, rel) })
+        }
+        menuOverlay(rows, solid = true,
+            title = if (move) "Move to folder" else "Copy to folder")
+    }
+
+    private fun newFolderDialog(item: VideoItem?, move: Boolean) {
+        if (rootFrame.findViewWithTag<View>("newFolderOverlay") != null) return
+        val overlay = FrameLayout(this).apply {
+            tag = "newFolderOverlay"
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            setOnClickListener { rootFrame.removeView(this) }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = solidPopupBg(this@MainActivity, 26f)
+            cardShadow(22f); setPadding(dp(18f), dp(16f), dp(18f), dp(14f)); isClickable = true
+        }
+        card.addView(popupTitle(this, "Create new folder"))
+        val input = EditText(this).apply {
+            hint = "Folder name"; setTextColor(Prefs.fg(this@MainActivity)); textSize = 15f
+            background = solidPopupBg(this@MainActivity, 14f, row = true)
+            setPadding(dp(12f), dp(11f), dp(12f), dp(11f)); maxLines = 1
+        }
+        card.addView(input)
+        card.addView(popupRow(this, R.drawable.ic_plus, "Create folder", false) {
+            val name = input.text.toString().trim()
+            rootFrame.removeView(overlay)
+            if (name.isNotEmpty()) {
+                val rel = createFolder(name)
+                if (rel != null && item != null) {
+                    if (move) moveVideoTo(item, rel) else copyVideoTo(item, rel)
+                }
+            }
+        }.apply { background = solidPopupBg(this@MainActivity, 14f, row = true) })
+        overlay.addView(card, FrameLayout.LayoutParams(dp(320f), -2, Gravity.CENTER))
+        rootFrame.addView(overlay)
+        overlay.alpha = 0f; overlay.animate().alpha(1f).setDuration(180).start()
+        card.scaleX = 0.85f; card.scaleY = 0.85f; card.alpha = 0f
+        card.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        input.requestFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+            .showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    /** Create Movies/<name> on the phone. Returns its relative path. */
+    private fun createFolder(name: String): String? {
+        val clean = name.replace(Regex("[/\\\\:*?\"<>|]"), " ").trim()
+        if (clean.isEmpty()) return null
+        val rel = "Movies/$clean"
+        val dir = java.io.File(
+            android.os.Environment.getExternalStorageDirectory(), rel)
+        val ok = dir.exists() || try { dir.mkdirs() } catch (e: Exception) { false }
+        if (!ok) {
+            Toast.makeText(this,
+                "Could not create folder. Turn on All files access for EVP Media, then try again.",
+                Toast.LENGTH_LONG).show()
+            Prefs.p(this).edit().putBoolean("allFilesAsked", false).apply()
+            requestAllFilesAccessUpfront()
+            return null
+        }
+        val created = (Prefs.p(this).getString("createdFolders", "") ?: "")
+            .lines().filter { it.isNotBlank() }.toMutableList()
+        if (rel !in created) {
+            created += rel
+            Prefs.p(this).edit().putString("createdFolders",
+                created.joinToString("\n")).apply()
+        }
+        Toast.makeText(this, "Folder created: $rel", Toast.LENGTH_SHORT).show()
+        return rel
+    }
+
+    private fun uniqueNameIn(rel: String, title: String): String {
+        val dir = java.io.File(
+            android.os.Environment.getExternalStorageDirectory(), rel)
+        if (!java.io.File(dir, title).exists()) return title
+        val base = title.substringBeforeLast('.', title)
+        val ext = title.substringAfterLast('.', "")
+        var n = 1
+        while (true) {
+            val cand = if (ext.isEmpty()) "$base ($n)" else "$base ($n).$ext"
+            if (!java.io.File(dir, cand).exists()) return cand
+            n++
+        }
+    }
+
+    private fun copyVideoTo(item: VideoItem, rel: String) {
+        showPrivateProgress("Copying to $rel")
+        pool.execute {
+            val ok = copyIntoFolder(item, rel)
+            runOnUiThread {
+                dismissPrivateProgress()
+                Toast.makeText(this, if (ok) "Copied to $rel"
+                    else "Copy failed", Toast.LENGTH_LONG).show()
+                if (ok) loadVideos()
+            }
+        }
+    }
+
+    /** Stream-copy into a gallery folder (works without all-files). */
+    private fun copyIntoFolder(item: VideoItem, rel: String): Boolean {
+        val ext = item.title.substringAfterLast('.', "").lowercase()
+        val mime = android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(ext) ?: "video/*"
+        val name = uniqueNameIn(rel, item.title)
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = android.content.ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Video.Media.MIME_TYPE, mime)
+                    put(MediaStore.Video.Media.RELATIVE_PATH, rel)
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+                val ok = try {
+                    val inp = contentResolver.openInputStream(item.uri)
+                        ?: throw Exception("no input")
+                    val out = contentResolver.openOutputStream(uri)
+                        ?: throw Exception("no output")
+                    inp.use { i -> out.use { o -> i.copyTo(o, 256 * 1024) } }
+                    true
+                } catch (e: Exception) { false }
+                if (!ok) {
+                    try { contentResolver.delete(uri, null, null) } catch (e: Exception) {}
+                    return false
+                }
+                val done = android.content.ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0) }
+                contentResolver.update(uri, done, null, null) > 0
+            } else {
+                val dir = java.io.File(
+                    android.os.Environment.getExternalStorageDirectory(), rel)
+                    .apply { mkdirs() }
+                val dest = java.io.File(dir, name)
+                val inp = contentResolver.openInputStream(item.uri) ?: return false
+                inp.use { i -> java.io.FileOutputStream(dest).use { o ->
+                    i.copyTo(o, 256 * 1024) } }
+                android.media.MediaScannerConnection.scanFile(
+                    this, arrayOf(dest.absolutePath), arrayOf(mime), null)
+                dest.exists() && dest.length() > 0
+            }
+        } catch (e: Exception) { false }
+    }
+
+    private fun moveVideoTo(item: VideoItem, rel: String, retry: Boolean = false) {
+        if (relativeFolderOf(item) == rel && !isVaultItem(item)) {
+            Toast.makeText(this, "Already in $rel", Toast.LENGTH_SHORT).show(); return
+        }
+        if (isVaultItem(item)) {
+            // Moving out of Private = restore into the chosen folder.
+            showPrivateProgress("Moving to $rel")
+            pool.execute {
+                val file = java.io.File(item.uri.path ?: "")
+                val ok = file.exists() && restoreToGallery(
+                    item.copy(folderKey = rel), file, 0, 1, 0, item.sizeBytes)
+                if (ok) {
+                    file.delete()
+                    savePrivateEntries(privateEntries()
+                        .filter { it.uri != item.uri.toString() })
+                }
+                runOnUiThread {
+                    dismissPrivateProgress()
+                    Toast.makeText(this, if (ok) "Moved to $rel" else "Move failed",
+                        Toast.LENGTH_LONG).show()
+                    loadVideos(); render()
+                }
+            }
+            return
+        }
+        // Fast path with All files access: real file move, no prompt.
+        if (hasAllFilesAccess()) {
+            val path = realPathOf(item)
+            if (path != null) {
+                pool.execute {
+                    val src = java.io.File(path)
+                    val dir = java.io.File(
+                        android.os.Environment.getExternalStorageDirectory(), rel)
+                        .apply { mkdirs() }
+                    val dest = java.io.File(dir, uniqueNameIn(rel, item.title))
+                    var ok = try { src.renameTo(dest) } catch (e: Exception) { false }
+                    if (!ok && src.exists()) {
+                        ok = try {
+                            src.inputStream().use { i ->
+                                java.io.FileOutputStream(dest).use { o ->
+                                    i.copyTo(o, 256 * 1024) } }
+                            dest.length() == src.length() && src.delete()
+                        } catch (e: Exception) { dest.delete(); false }
+                    }
+                    if (ok) {
+                        try { contentResolver.delete(item.uri, null, null) }
+                        catch (e: Exception) {}
+                        android.media.MediaScannerConnection.scanFile(this,
+                            arrayOf(dest.absolutePath), null, null)
+                    }
+                    runOnUiThread {
+                        Toast.makeText(this, if (ok) "Moved to $rel" else "Move failed",
+                            Toast.LENGTH_LONG).show()
+                        loadVideos()
+                    }
+                }
+                return
+            }
+        }
+        // MediaStore move: change RELATIVE_PATH (Android may ask once).
+        try {
+            val values = android.content.ContentValues().apply {
+                if (Build.VERSION.SDK_INT >= 29)
+                    put(MediaStore.Video.Media.RELATIVE_PATH, rel)
+            }
+            val n = if (Build.VERSION.SDK_INT >= 29)
+                contentResolver.update(item.uri, values, null, null) else 0
+            if (n > 0) {
+                Toast.makeText(this, "Moved to $rel", Toast.LENGTH_SHORT).show()
+                loadVideos()
+            } else copyThenDelete(item, rel)
+        } catch (e: android.app.RecoverableSecurityException) {
+            if (retry) { copyThenDelete(item, rel); return }
+            pendingMove = item to rel
+            try { internalLaunch = true; startIntentSenderForResult(
+                e.userAction.actionIntent.intentSender, 11, null, 0, 0, 0) }
+            catch (e2: Exception) { pendingMove = null; copyThenDelete(item, rel) }
+        } catch (e: Exception) { copyThenDelete(item, rel) }
+    }
+
+    private fun copyThenDelete(item: VideoItem, rel: String) {
+        showPrivateProgress("Moving to $rel")
+        pool.execute {
+            val copied = copyIntoFolder(item, rel)
+            runOnUiThread {
+                dismissPrivateProgress()
+                if (copied) deleteVideos(listOf(item))
+                else Toast.makeText(this, "Move failed", Toast.LENGTH_LONG).show()
+                loadVideos()
+            }
+        }
     }
 
     /** Small solid sort popup: no gradient, no border; choice is persisted.
@@ -2140,6 +2841,15 @@ class MainActivity : Activity() {
     }
 
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        if (req == 12) {
+            loadVideos(); render()
+        }
+        if (req == 11) {
+            val pm = pendingMove; pendingMove = null
+            if (res == RESULT_OK && pm != null) moveVideoTo(pm.first, pm.second, retry = true)
+            else if (pm != null) Toast.makeText(this, "Move cancelled",
+                Toast.LENGTH_SHORT).show()
+        }
         if (req == 5 && res == RESULT_OK) pendingRename?.let { (item, name) ->
             pendingRename = null; renameVideo(item, name) }
         if (req == 6 && res == RESULT_OK) pendingDelete?.let { item ->
@@ -2226,7 +2936,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startPlayer(uris: List<Uri>, index: Int, titles: List<String>) {
+    private fun startPlayer(uris: List<Uri>, index: Int, titles: List<String>,
+                            sizes: List<Pair<Int, Int>> = emptyList()) {
         internalLaunch = true; startActivity(Intent(this, PlayerActivity::class.java).apply {
             // REORDER_TO_FRONT expands an existing PiP player instead of
             // stacking a second player under its stale floating window.
@@ -2234,6 +2945,11 @@ class MainActivity : Activity() {
                 Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putStringArrayListExtra("uris", ArrayList(uris.map { it.toString() }))
             putStringArrayListExtra("titles", ArrayList(titles))
+            // Display size per video (rotation applied): the player seeds
+            // its aspect from this even when metadata reading fails
+            // (vertical MKV/reels), so they never zoom/shrink.
+            putIntegerArrayListExtra("widths", ArrayList(sizes.map { it.first }))
+            putIntegerArrayListExtra("heights", ArrayList(sizes.map { it.second }))
             putExtra("index", index)
         })
         @Suppress("DEPRECATION") overridePendingTransition(R.anim.enter_right, R.anim.exit_left)
@@ -2254,7 +2970,8 @@ class MainActivity : Activity() {
     private data class PrivateEntry(
         val uri: String, val title: String, val fileName: String = "",
         val durationMs: Long = 0, val sizeBytes: Long = 0,
-        val width: Int = 0, val height: Int = 0)
+        val width: Int = 0, val height: Int = 0,
+        val originalFolder: String = "") // where it lived before hiding
 
     private fun vaultDir() = java.io.File(filesDir, "private_videos").apply { mkdirs() }
     private fun isVaultItem(item: VideoItem) =
@@ -2267,12 +2984,15 @@ class MainActivity : Activity() {
                 val p = line.split('\t')
                 PrivateEntry(p[0], p.getOrElse(1) { "Video" }, p.getOrElse(2) { "" },
                     p.getOrNull(3)?.toLongOrNull() ?: 0, p.getOrNull(4)?.toLongOrNull() ?: 0,
-                    p.getOrNull(5)?.toIntOrNull() ?: 0, p.getOrNull(6)?.toIntOrNull() ?: 0)
+                    p.getOrNull(5)?.toIntOrNull() ?: 0, p.getOrNull(6)?.toIntOrNull() ?: 0,
+                    p.getOrElse(7) { "" })
             }
     private fun savePrivateEntries(entries: List<PrivateEntry>) {
         Prefs.p(this).edit().putString("privateVideos", entries.joinToString("\n") {
             listOf(it.uri, it.title.replace('\t', ' ').replace('\n', ' '), it.fileName,
-                it.durationMs, it.sizeBytes, it.width, it.height).joinToString("\t")
+                it.durationMs, it.sizeBytes, it.width, it.height,
+                it.originalFolder.replace('\t', ' ').replace('\n', ' '))
+                .joinToString("\t")
         }).apply()
     }
     private fun privateUris(): Set<String> = privateEntries().map { it.uri }.toSet()
@@ -2289,7 +3009,8 @@ class MainActivity : Activity() {
                 if (!f.exists()) null else VideoItem(
                     Uri.fromFile(f), e.title, "Private · hidden from gallery",
                     e.durationMs, e.fileName.hashCode().toLong(), e.sizeBytes,
-                    e.width, e.height, f.lastModified() / 1000)
+                    e.width, e.height, f.lastModified() / 1000,
+                    folderKey = e.originalFolder)
             } else byUri[e.uri] ?: VideoItem(
                 Uri.parse(e.uri), e.title, "Private · still in phone gallery",
                 e.durationMs, e.uri.hashCode().toLong(), e.sizeBytes, e.width, e.height)
@@ -2494,7 +3215,8 @@ class MainActivity : Activity() {
                 entries += PrivateEntry(Uri.fromFile(c.file).toString(), c.item.title,
                     c.file.name, c.item.durationMs,
                     if (c.item.sizeBytes > 0) c.item.sizeBytes else c.file.length(),
-                    c.item.width, c.item.height)
+                    c.item.width, c.item.height,
+                    originalFolder = relativeFolderOf(c.item))
                 hidden++
             }
         }
@@ -2550,7 +3272,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 dismissPrivateProgress()
                 Toast.makeText(this, when {
-                    failed == 0 -> "Back in your phone gallery (Movies/EVP Media)"
+                    failed == 0 -> "Back in your phone gallery, in its original folder"
                     restored > 0 -> "$restored back in gallery, $failed could not be moved"
                     else -> "Could not move back. Video stays safely in Private Folder."
                 }, Toast.LENGTH_LONG).show()
@@ -2558,6 +3280,13 @@ class MainActivity : Activity() {
                 loadVideos(); render()
             }
         }
+    }
+
+    /** Original folder if remembered and sane, else Movies/EVP Media. */
+    private fun restoreFolderOf(item: VideoItem): String {
+        val k = item.folderKey.trim().trim('/')
+        return if (k.isNotEmpty() && !k.startsWith("/") && !k.contains("..") &&
+            k != "Private") k else "Movies/EVP Media"
     }
 
     private fun restoreToGallery(item: VideoItem, file: java.io.File, index: Int,
@@ -2590,7 +3319,7 @@ class MainActivity : Activity() {
                 val values = android.content.ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, item.title)
                     put(MediaStore.Video.Media.MIME_TYPE, mime)
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/EVP Media")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, restoreFolderOf(item))
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 val uri = contentResolver.insert(
@@ -2607,9 +3336,8 @@ class MainActivity : Activity() {
             } else {
                 @Suppress("DEPRECATION")
                 val dir = java.io.File(
-                    android.os.Environment.getExternalStoragePublicDirectory(
-                        android.os.Environment.DIRECTORY_MOVIES), "EVP Media")
-                    .apply { mkdirs() }
+                    android.os.Environment.getExternalStorageDirectory(),
+                    restoreFolderOf(item)).apply { mkdirs() }
                 var dest = java.io.File(dir, item.title)
                 var n = 1
                 while (dest.exists()) {
@@ -3342,6 +4070,142 @@ class MainActivity : Activity() {
         }
     }
 
+
+    // ---------- series grouping ----------
+    /** Downloaded series episodes used to scatter all over the library.
+     *  Group by the series name parsed from S01E02 / Season 1 Episode 2 /
+     *  EP02 style titles; episodes sorted season then episode. */
+    private fun seriesKeyOf(title: String): Triple<String, Int, Int>? {
+        val clean = title.substringBeforeLast('.')
+        val patterns = listOf(
+            Regex("(?i)^(.*?)[ ._-]*S(\\d{1,2})[ ._-]*E(\\d{1,3})\\b"),
+            Regex("(?i)^(.*?)[ ._-]*Season[ ._-]*(\\d{1,2})[ ._-]*Episode[ ._-]*(\\d{1,3})\\b"),
+            Regex("(?i)^(.*?)[ ._-]+(?:EP|Episode)[ ._-]*(\\d{1,3})\\b"))
+        for ((i, re) in patterns.withIndex()) {
+            val m = re.find(clean) ?: continue
+            val name = m.groupValues[1].replace(Regex("[._]+"), " ")
+                .replace(Regex("\\s+"), " ").trim(' ', '-', '_')
+            if (name.length < 2) continue
+            val season = if (i == 2) 1 else m.groupValues[2].toIntOrNull() ?: 1
+            val ep = m.groupValues[if (i == 2) 2 else 3].toIntOrNull() ?: 0
+            return Triple(name.lowercase(), season, ep)
+        }
+        return null
+    }
+    private fun seriesGroups(items: List<VideoItem>): List<Triple<String, List<VideoItem>, String>> {
+        val byKey = mutableMapOf<String, MutableList<Pair<VideoItem, Pair<Int, Int>>>>()
+        val names = mutableMapOf<String, String>()
+        items.forEach { v ->
+            val k = seriesKeyOf(v.title) ?: return@forEach
+            byKey.getOrPut(k.first) { mutableListOf() } += v to (k.second to k.third)
+            if (k.first !in names) names[k.first] =
+                v.title.substringBeforeLast('.').replace(Regex("[._]+"), " ")
+                    .let { t -> seriesKeyOf(v.title)?.let { t } ?: t }
+                    .replace(Regex("(?i)[ ._-]*S\\d{1,2}[ ._-]*E\\d{1,3}.*$"), "")
+                    .replace(Regex("(?i)[ ._-]*Season[ ._-]*\\d+.*$"), "")
+                    .replace(Regex("(?i)[ ._-]+(?:EP|Episode)[ ._-]*\\d+.*$"), "")
+                    .trim(' ', '-', '_').ifEmpty { k.first }
+        }
+        return byKey.entries.filter { it.value.size >= 2 }
+            .map { (key, eps) ->
+                Triple(key, eps.sortedWith(compareBy({ it.second.first }, { it.second.second }))
+                    .map { it.first }, names[key] ?: key) }
+            .sortedBy { it.third.lowercase() }
+    }
+
+    // ---------- folders/series grid: small tiles side by side, with names ----------
+    private fun folderGrid(
+        tiles: List<Pair<Triple<String, String, VideoItem?>, () -> Unit>>
+    ): LinearLayout {
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val cols = if (resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE) 5 else 3
+        tiles.chunked(cols).forEach { chunk ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12f) }
+            }
+            chunk.forEachIndexed { i, (info, onClick) ->
+                val (name, count, first) = info
+                val tile = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                    background = glassBg(this@MainActivity, 18f, 54); cardShadow(10f)
+                    setPadding(dp(8f), dp(12f), dp(8f), dp(10f))
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                        if (i > 0) leftMargin = dp(10f) }
+                }
+                val iconBox = FrameLayout(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(52f), dp(52f))
+                }
+                val thumb = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    layoutParams = FrameLayout.LayoutParams(-1, -1)
+                    visibility = View.INVISIBLE
+                }
+                iconBox.addView(ImageView(this).apply {
+                    setImageResource(R.drawable.ic_folder)
+                    setColorFilter(Prefs.accent(this@MainActivity))
+                    layoutParams = FrameLayout.LayoutParams(dp(44f), dp(44f), Gravity.CENTER)
+                })
+                iconBox.addView(thumb)
+                if (first != null) loadThumb(thumb, first, 200, 200) {
+                    thumb.visibility = View.VISIBLE }
+                tile.addView(iconBox)
+                tile.addView(TextView(this).apply {
+                    text = name; setTextColor(Prefs.fg(this@MainActivity)); textSize = 13.5f
+                    typeface = Typeface.DEFAULT_BOLD; maxLines = 2; gravity = Gravity.CENTER
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, dp(8f), 0, dp(1f))
+                })
+                tile.addView(TextView(this).apply {
+                    text = count; setTextColor(Prefs.subFg(this@MainActivity)); textSize = 11.5f
+                    gravity = Gravity.CENTER
+                })
+                tile.rubberDrag { onClick() }
+                row.addView(tile)
+            }
+            repeat(cols - chunk.size) { row.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = dp(10f) } }) }
+            grid.addView(row)
+        }
+        return grid
+    }
+
+    // ---------- startup loading: skeleton shimmer of the Home layout
+    // (no spinner, no seconds shown; engine warms up behind it) ----------
+    private fun showLoadingScreen() {
+        PlayerHolder.ensureEngine(this)
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pageBg(this@MainActivity)
+            isClickable = true
+            setPadding(dp(18f), dp(20f), dp(18f), 0)
+        }
+        // Real header row (logo + name) so it already feels like Home,
+        // then the shimmering skeleton of folders/continue/recent.
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        header.addView(FrameLayout(this).apply {
+            background = glassBg(this@MainActivity, 16f, 70); elevation = dp(6f).toFloat()
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.logo_bucket)
+                layoutParams = FrameLayout.LayoutParams(dp(42f), dp(42f), Gravity.CENTER)
+            })
+            layoutParams = LinearLayout.LayoutParams(dp(56f), dp(56f))
+        })
+        header.addView(TextView(this).apply {
+            text = "EVP Media"; setTextColor(Prefs.fg(this@MainActivity)); textSize = 27f
+            typeface = Typeface.DEFAULT_BOLD; setPadding(dp(12f), 0, 0, 0)
+        })
+        overlay.addView(header)
+        overlay.addView(skeletonHome(this))
+        rootFrame.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        handler.postDelayed({
+            overlay.animate().alpha(0f).setDuration(260).withEndAction {
+                rootFrame.removeView(overlay) }.start()
+        }, 2000)
+    }
+
     // ---------- skeleton loading (tab switch / library load) ----------
     private fun showSkeleton() {
         if (!::content.isInitialized) return
@@ -3374,22 +4238,27 @@ class MainActivity : Activity() {
             .withEndAction { rootFrame.removeView(img); bmp.recycle() }.start()
     }
 
-    private fun renderAnimated() {
-        showSkeleton()
-        val token = ++skeletonToken
-        handler.postDelayed({
-            if (token != skeletonToken || isFinishing || isDestroyed) return@postDelayed
-            // Crossfade skeleton -> real content: removing the skeleton and
-            // fading content in from transparent flashed the page colour.
-            val scroll = mainScroll
-            val snap = scroll?.let { captureView(it) }
-            val loc = IntArray(2); val rootLoc = IntArray(2)
-            scroll?.getLocationOnScreen(loc); rootFrame.getLocationOnScreen(rootLoc)
-            render(keepScroll = false)
-            if (snap != null && scroll != null)
-                fadeSnapshotOver(snap, loc[0] - rootLoc[0], loc[1] - rootLoc[1],
-                    scroll.width, scroll.height)
-        }, 320)
+    /** Fast screen transition: real content immediately (data is in
+     *  memory), sliding/fading in from the navigation direction over
+     *  the fading snapshot of the previous screen. No skeleton wait --
+     *  skeleton is only for first library load and startup. */
+    private fun renderAnimated(dir: Int = 0) {
+        skeletonToken++ // cancel any pending skeleton render
+        if (!::content.isInitialized) { render(keepScroll = false); return }
+        // ONE smooth transition: new screen slides/fades in from the
+        // navigation direction. The old snapshot-crossfade drew the
+        // previous screen fading OVER the new one while it also slid
+        // and faded -- tab switches looked like a reload/glitch.
+        // Thumbnails are cached, so cards appear in the same frame.
+        render(keepScroll = false, animateIn = false)
+        content.animate().cancel()
+        content.alpha = 0.55f
+        content.translationX = if (dir != 0) dp(30f * dir).toFloat() else 0f
+        content.translationY = if (dir == 0) dp(14f).toFloat() else 0f
+        content.animate().alpha(1f).translationX(0f).translationY(0f)
+            .setDuration(210)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+            .start()
     }
 
     private fun openFileButton() = Button(this).apply {
@@ -3429,7 +4298,8 @@ class MainActivity : Activity() {
             searchVisible -> toggleSearch()
             permissionOverlay != null -> { /* dialog must be answered */ }
             openPlaylist -> { openPlaylist = false; renderAnimated() }
-            openFolder != null -> { openFolder = null; renderAnimated() }
+            openSeries != null -> { openSeries = null; renderAnimated() }
+            openFolder != null -> { openFolder = null; openFolderName = null; renderAnimated() }
             tab != 0 -> switchTab(0)
             else -> super.onBackPressed()
         }

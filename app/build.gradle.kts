@@ -6,8 +6,8 @@ android {
         applicationId = "com.evpmedia.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.04.1"
+        versionCode = 7
+        versionName = "0.04.5"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") } // 64-bit + 32-bit phones
     splits { abi { isEnable = true; reset(); include("arm64-v8a", "armeabi-v7a"); isUniversalApk = true } }
     }

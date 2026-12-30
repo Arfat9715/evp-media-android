@@ -36,12 +36,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - নতুন version থাকলে premium solid popup (no blue/gradient/border):
  *   Update / Later। Later দিলে পরের বার ঢুকলে আবার আসবে,
  *   যতক্ষণ update না করা হয়।
- * - Update চাপলে browser-এ না গিয়ে app-এর ভিতরেই universal APK
- *   (EVP-Media-Android.apk) automatically download হয়, progress % দেখায়,
- *   cancel করা যায়, শেষে Android installer খোলে। Install-এর confirm আর
- *   "unknown apps" permission Android নিজে চায় — সেটা bypass করা যায় না,
- *   সহজ ভাষায় বুঝিয়ে দেওয়া হয়। একই release key, তাই পুরনোর উপর
- *   install হয়ে settings/progress থেকে যায়।
+ * - Update চাপলে official GitHub download browser-এ খোলে। App নিজে
+ *   APK download/install করে না (REQUEST_INSTALL_PACKAGES নেই) —
+ *   ওই pattern থাকলে Play Protect sideload install hard-block করে।
+ *   একই release key, তাই পুরনোর উপর install হয়ে settings/progress
+ *   থেকে যায়।
  */
 object UpdateChecker {
     private const val API_URL =
@@ -54,10 +53,6 @@ object UpdateChecker {
     private val io = Executors.newSingleThreadExecutor()
     private var checking = false
     private var flowActive = false // update popup / download / install showing
-    private var pendingInstall: File? = null
-    private var pendingActivity: Activity? = null
-    private var pendingRoot: FrameLayout? = null
-    private var pendingOnSettled: (() -> Unit)? = null
 
     private data class Release(
         val version: String, val notes: String,
@@ -88,19 +83,9 @@ object UpdateChecker {
         check(a, root, manual = true, canShow = { true }, onSettled = {})
     }
 
-    /** Call from onResume: if the user just allowed "install unknown
-     *  apps" in Android Settings, continue straight to the installer. */
-    fun onResume(a: Activity) {
-        val file = pendingInstall ?: return
-        if (pendingActivity !== a) return
-        if (Build.VERSION.SDK_INT < 26 || a.packageManager.canRequestPackageInstalls()) {
-            pendingInstall = null
-            val root = pendingRoot; pendingRoot = null; pendingActivity = null
-            val settled = pendingOnSettled ?: {}; pendingOnSettled = null
-            if (root != null && file.exists()) install(a, root, file, settled)
-            else settled()
-        }
-    }
+    /** Kept for callers; updates now open in the browser, so there is
+     *  no pending in-app install to resume. */
+    fun onResume(a: Activity) {}
 
     /** Fetch latest release. GitHub API first (notes + size), but the
      *  unauthenticated API allows only 60 requests/hour per IP — on
@@ -279,10 +264,11 @@ object UpdateChecker {
         card.addView(bodyText(a,
             "A new version of EVP Media is ready. You have ${currentVersion(a)}." +
                 (if (rel.notes.isNotEmpty()) "\n\n${rel.notes}" else "") + sizeText +
-                "\n\nTap Update and it downloads right here in the app. " +
-                "Your settings and watch progress will stay."))
+                "\n\nTap Update and the official download opens in your " +
+                "browser. Install it over this app — your settings and " +
+                "watch progress will stay."))
         card.addView(popupRow(a, R.drawable.ic_download_simple, "Update now", true) {
-            root.removeView(ov); startDownload(a, root, rel, onSettled)
+            root.removeView(ov); openDownload(a, root, rel, onSettled)
         })
         card.addView(popupRow(a, R.drawable.ic_x, "Later", false) {
             // Later only closes it for this entry: next time the app is
@@ -307,169 +293,18 @@ object UpdateChecker {
         }.apply { background = solidPopupBg(a, 14f, row = true) })
     }
 
-    // ---------- in-app download with progress + cancel ----------
-
-    private fun startDownload(a: Activity, root: FrameLayout, rel: Release,
-                              onSettled: () -> Unit) {
-        flowActive = true
-        val (ov, card) = overlay(a, root, "updateOverlay", dismissOnTapOutside = false)
-        iconBadge(a, card, R.drawable.ic_download_simple)
-        card.addView(popupTitle(a, "Downloading update ${rel.version}"))
-        val status = bodyText(a, "Starting download…")
-        card.addView(status)
-        // Progress bar: solid track + accent fill (no gradient, no border)
-        val track = FrameLayout(a).apply {
-            background = solidPopupBg(a, 8f, row = true)
-            layoutParams = LinearLayout.LayoutParams(-1, a.dp(10f)).apply {
-                bottomMargin = a.dp(14f) }
-        }
-        val fill = View(a).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = a.dp(5f).toFloat(); setColor(Prefs.accent(a)) }
-            layoutParams = FrameLayout.LayoutParams(0, -1)
-        }
-        track.addView(fill); card.addView(track)
-
-        val cancelled = AtomicBoolean(false)
-        var connRef: HttpURLConnection? = null
-        card.addView(popupRow(a, R.drawable.ic_x, "Cancel download", false) {
-            cancelled.set(true)
-            try { connRef?.disconnect() } catch (e: Exception) {}
-            root.removeView(ov); onSettled()
-            Toast.makeText(a, "Update download cancelled", Toast.LENGTH_SHORT).show()
-        }.apply { background = solidPopupBg(a, 14f, row = true) })
-
-        io.execute {
-            var failure: String? = null
-            var doneFile: File? = null
-            try {
-                val dir = File(a.cacheDir, "updates").apply { mkdirs() }
-                dir.listFiles()?.forEach { it.delete() } // clear old downloads
-                val part = File(dir, "EVP-Media-Android.apk.part")
-                val target = File(dir, "EVP-Media-Android.apk")
-                var url = rel.apkUrl; var redirects = 0
-                var conn: HttpURLConnection
-                while (true) {
-                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 20000; readTimeout = 30000
-                        instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", "EVP-Media-Android/${currentVersion(a)}")
-                    }
-                    connRef = conn
-                    val code = conn.responseCode
-                    if (code in 301..308) {
-                        val loc = conn.getHeaderField("Location")
-                        conn.disconnect()
-                        if (loc.isNullOrEmpty() || ++redirects > 5)
-                            throw Exception("download link problem")
-                        url = URL(URL(url), loc).toString(); continue
-                    }
-                    if (code !in 200..299) throw Exception("server answered $code")
-                    break
-                }
-                val total = if (rel.apkSize > 0) rel.apkSize else conn.contentLengthLong
-                var read = 0L; var lastPct = -1
-                conn.inputStream.use { input ->
-                    FileOutputStream(part).use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            if (cancelled.get()) throw InterruptedException()
-                            val n = input.read(buf); if (n < 0) break
-                            out.write(buf, 0, n); read += n
-                            if (total > 0) {
-                                val pct = (read * 100 / total).toInt().coerceIn(0, 100)
-                                if (pct != lastPct) { lastPct = pct
-                                    handler.post {
-                                        status.text = "Downloading… $pct%  " +
-                                            "(${read / 1048576} of ${total / 1048576} MB)"
-                                        val w = track.width
-                                        if (w > 0) fill.layoutParams =
-                                            FrameLayout.LayoutParams(w * pct / 100, -1)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                conn.disconnect()
-                if (cancelled.get()) throw InterruptedException()
-                if (total > 0 && read < total) throw Exception("download stopped early")
-                if (part.length() < 1024 * 1024) throw Exception("downloaded file looks wrong")
-                // Safety: the file must really be EVP Media, nothing else.
-                val info = a.packageManager.getPackageArchiveInfo(part.absolutePath, 0)
-                if (info == null || info.packageName != a.packageName)
-                    throw Exception("downloaded file is not EVP Media")
-                if (!part.renameTo(target)) { part.copyTo(target, overwrite = true); part.delete() }
-                doneFile = target
-            } catch (e: InterruptedException) {
-                // user cancelled — popup already closed
-            } catch (e: Exception) {
-                if (!cancelled.get()) failure = e.message ?: "download failed"
-            }
-            handler.post {
-                if (cancelled.get()) return@post
-                root.removeView(ov)
-                if (a.isFinishing || a.isDestroyed) { onSettled(); return@post }
-                val f = doneFile
-                if (f != null) install(a, root, f, onSettled)
-                else showMessage(a, root, "Download did not finish",
-                    "The update could not be downloaded. Please check your " +
-                        "internet connection and try again.\n($failure)",
-                    retry = { startDownload(a, root, rel, onSettled) },
-                    onSettled = onSettled)
-            }
-        }
-    }
-
-    // ---------- install (Android asks the final confirm itself) ----------
-
-    private fun install(a: Activity, root: FrameLayout, file: File,
-                        onSettled: () -> Unit) {
-        flowActive = true
-        if (Build.VERSION.SDK_INT >= 26 && !a.packageManager.canRequestPackageInstalls()) {
-            // One-time Android permission: explain simply, then open the
-            // exact Android settings page. Never bypassed.
-            val (ov, card) = overlay(a, root, "updateOverlay",
-                onDismissOutside = onSettled)
-            iconBadge(a, card, R.drawable.ic_info)
-            card.addView(popupTitle(a, "One small permission"))
-            card.addView(bodyText(a,
-                "The update is downloaded. Android asks once: allow EVP Media " +
-                    "to install updates.\n\nTap \"Allow in Settings\", turn the " +
-                    "switch ON, then come back — the install will start by itself. " +
-                    "This is Android's own safety step for every app outside the Play Store."))
-            card.addView(popupRow(a, R.drawable.ic_gear, "Allow in Settings", true) {
-                root.removeView(ov)
-                pendingInstall = file; pendingActivity = a; pendingRoot = root
-                pendingOnSettled = onSettled
-                try {
-                    a.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:${a.packageName}")))
-                } catch (e: Exception) {
-                    pendingInstall = null; pendingOnSettled = null
-                    showMessage(a, root, "Could not open Settings",
-                        "Please allow \"Install unknown apps\" for EVP Media in " +
-                            "Android Settings, then tap Check for updates again.",
-                        onSettled = onSettled)
-                }
-            })
-            card.addView(popupRow(a, R.drawable.ic_x, "Not now", false) {
-                root.removeView(ov); onSettled()
-            }.apply { background = solidPopupBg(a, 14f, row = true) })
-            return
-        }
+    // ---------- open official download in browser ----------
+    // Deliberately NO in-app APK download/install and no
+    // REQUEST_INSTALL_PACKAGES permission: Play Protect hard-blocks
+    // sideloaded apps with that dropper pattern, even on Install Anyway.
+    private fun openDownload(a: Activity, root: FrameLayout, rel: Release,
+                             onSettled: () -> Unit) {
         try {
-            val uri = FileProvider.getUriForFile(a, "${a.packageName}.fileprovider", file)
-            a.startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
+            a.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.apkUrl)))
             onSettled()
         } catch (e: Exception) {
-            showMessage(a, root, "Could not start the install",
-                "Please tap Check for updates and try again.\n(${e.message})",
+            showMessage(a, root, "Could not open the download",
+                "Please open this link in your browser:\n${rel.apkUrl}",
                 onSettled = onSettled)
         }
     }
